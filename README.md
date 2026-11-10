@@ -10,8 +10,9 @@ Syncs Hermes memory (`memories/MEMORY.md`, `memories/USER.md`) and skills betwee
 |---|---|
 | 1 Discovery | done (`docs/DISCOVERY.md`) |
 | 2 Allowlist, path safety, memory format, bundled classifier, lock helper | done |
-| 3 Hub API, token auth, Tailscale whois | done, pending the on-network checks on pelle |
-| 4–7 Client sync, memory merge, watcher/services, dry-run/status/restore | not started |
+| 3 Hub API, token auth, Tailscale whois | done, verified on pelle |
+| 4 Client skills sync (`hsync once`, `--dry-run`, `--first-sync`) | done, verified against the scratch hub |
+| 5–7 Memory merge, watcher/services, conflicts/restore | not started |
 
 ## Requirements
 
@@ -46,6 +47,18 @@ Global flags, accepted by every command:
 | `--bundled-skills-dir <dir>` | `<hermes-home>/hermes-agent/skills` | read-only source for "is this DESCRIPTION.md pristine" |
 
 `serve` also takes `--bind <tailscale ip>`, `--port <n>` (default 47821) and `--tailscale-bin <path>`. The hub binds to its Tailscale address only (auto-detected; a wildcard is refused) and checks every request in order: source address in 100.64.0.0/10 or fd7a:115c:a1e0::/48 (else 403), bearer token (else 401), `tailscale whois` login and optional node allowlist (else 403; any whois error refuses).
+
+## Running the client
+
+```sh
+ssh pelle cat .hermes-sync/token | node dist/src/cli.js init --role client --hub http://<pelle tailscale ip>:47821
+node dist/src/cli.js once --dry-run      # first time: review the first-sync plan
+node dist/src/cli.js once --first-sync   # applies exactly the reviewed plan (refused if it changed)
+node dist/src/cli.js once                # one cycle; exit 0 on success, 1 on error
+node dist/src/cli.js status [--json]
+```
+
+The first sync never uses mtimes. Where the two sides differ, the hub wins and the Mac's version goes to `~/.hermes-sync/conflicts/skills/`. After that, each cycle does a three-way merge against the base snapshot in `~/.hermes-sync/base/skills.json`; conflicts are resolved by newer mtime, and the loser is saved under `conflicts/`, never in `skills/`. Memory files are not synced until milestone 5.
 
 ## API (hub)
 

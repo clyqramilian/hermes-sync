@@ -118,6 +118,7 @@ export function createHubServer(o: HubOptions): http.Server {
       bundledPristineLoose: scan.bundledPristineLoose,
       limits: await readMemoryLimits(s.hermesHome),
       skipped: scan.skipped,
+      excludedCount: scan.excludedCount,
     };
   }
 

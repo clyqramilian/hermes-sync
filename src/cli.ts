@@ -18,6 +18,8 @@ import { BindError, resolveBindAddress } from "./hub/net.js";
 import { cleanHistory, createHubServer } from "./hub/server.js";
 import { HubState } from "./hub/state.js";
 import { CachedWhois, TailscaleCliWhois } from "./hub/whois.js";
+import { CycleBusy, FirstSyncRequired, reportStatus, runCycle } from "./client/cycle.js";
+import { HubClient, HubError, HubUnreachableError } from "./client/hub.js";
 
 const BOOL_FLAGS = new Set(["json", "force", "dry-run", "first-sync", "help"]);
 
@@ -195,11 +197,46 @@ async function cmdServe(a: Args): Promise<number> {
   return new Promise<number>(() => undefined); // runs until signalled
 }
 
+async function cmdOnce(a: Args): Promise<number> {
+  const s = await loadSettings(overrides(a.flags));
+  if (s.role !== "client") throw new ConfigError(`this state dir is configured as ${s.role}; "once" runs on the client`);
+  checkHermesHome(s.hermesHome);
+  const logger = fileLogger(s.logPath);
+  const hub = new HubClient(s.hubUrl!, await readToken(s.tokenPath));
+  try {
+    const r = await runCycle(s, { dryRun: a.flags["dry-run"] === true, firstSync: a.flags["first-sync"] === true, hub, logger, print: (l) => console.log(l) });
+    if (!r.dryRun) {
+      const c = Object.entries(r.counts).filter(([k]) => k !== "excluded-bundled").map(([k, v]) => `${k}=${v}`).join(" ");
+      console.log(`${r.changes} changes${c ? ` (${c})` : ""}${r.skipped.length ? `, ${r.skipped.length} skipped (next cycle retries)` : ""}`);
+      for (const f of r.conflicts) console.log(`conflict: loser saved as ${f}`);
+      if (r.firstSync && !r.baseSaved) {
+        console.log("first sync incomplete; review with --dry-run and run --first-sync again");
+        return 1;
+      }
+    }
+    return 0;
+  } catch (e) {
+    if (e instanceof FirstSyncRequired || e instanceof CycleBusy) {
+      console.error(`hsync: ${e.message}`);
+      return 1;
+    }
+    if (e instanceof HubUnreachableError || e instanceof HubError) {
+      await reportStatus(s, null, { lastError: e.message });
+      await logger.warn("cycle-failed", { error: e.message });
+      console.error(`hsync: ${e.message}`);
+      return 1;
+    }
+    throw e;
+  }
+}
+
 async function cmdStatus(a: Args): Promise<number> {
   const s = await loadSettings(overrides(a.flags));
-  if (s.role !== "hub") {
-    console.error("client status arrives with milestone 4");
-    return 1;
+  if (s.role === "client") {
+    const st = await reportStatus(s, null, {});
+    if (a.flags.json === true) console.log(JSON.stringify(st, null, 2));
+    else console.log(`${st.host}: conflicts=${st.conflicts} overLimit=${st.overLimit} lastSync=${st.lastSync ?? "never"} lastError=${st.lastError ?? "none"}`);
+    return 0;
   }
   const u = await new HubState(s).union();
   if (a.flags.json === true) {
@@ -229,8 +266,9 @@ export async function main(argv: string[]): Promise<number> {
         return await cmdServe(a);
       case "status":
         return await cmdStatus(a);
-      case "client":
       case "once":
+        return await cmdOnce(a);
+      case "client":
       case "conflicts":
       case "restore":
       case "install-service":

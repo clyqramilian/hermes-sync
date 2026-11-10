@@ -1,0 +1,374 @@
+// One client sync cycle for skills (SPEC §4.4, §6). Memory files are left to milestone 5.
+//
+// Safety properties:
+//  - every local write re-checks that the file still has the hash the plan saw (else skip);
+//  - every pull checks the bytes against the manifest hash (else skip);
+//  - every hub write carries If-Match (409/503 mean "re-diff next cycle", not an error);
+//  - nothing is overwritten or deleted without a history snapshot first;
+//  - a skipped action leaves its base entry alone, so the next cycle re-decides it.
+import { mkdir, readFile, rm, unlink, writeFile } from "node:fs/promises";
+import path from "node:path";
+import type { Settings } from "../config.js";
+import { atomicWrite, pruneEmptyDirs, sha256, snapshotToHistory, withExec } from "../fsutil.js";
+import { HubState, type HostStatus } from "../hub/state.js";
+import { nullLogger, type Logger } from "../log.js";
+import { checkOnDisk } from "../paths.js";
+import { HomeScanner } from "../scan.js";
+import { loadBase, saveBase, type Base } from "./base.js";
+import { HubClient, type Manifest } from "./hub.js";
+import { category, planSkills, type Action, type BaseVer, type Ver } from "./plan.js";
+import { computeScope } from "./scope.js";
+
+export class FirstSyncRequired extends Error {}
+export class CycleBusy extends Error {}
+
+export type CycleOptions = {
+  dryRun?: boolean;
+  firstSync?: boolean;
+  hub?: HubClient;
+  logger?: Logger;
+  print?: (line: string) => void;
+  now?: () => number;
+  busyWindowMs?: number;
+};
+
+export type CycleResult = {
+  firstSync: boolean;
+  dryRun: boolean;
+  counts: Record<string, number>;
+  changes: number;
+  conflicts: string[];
+  skipped: Array<{ path: string; why: string }>;
+  excluded: { localDot: number; hubDot: number | null };
+  baseSaved: boolean;
+};
+
+const FIRST_SYNC_PLAN = "first-sync-plan.json";
+
+function planDigest(actions: Action[]): string {
+  const norm = actions.map((a) => {
+    const v = (x: Ver | null | undefined) => (x ? `${x.sha256}:${x.exec ? 1 : 0}` : "-");
+    switch (a.kind) {
+      case "pull": return `pull ${a.path} ${a.why} ${v(a.local)} ${v(a.remote)}`;
+      case "push": return `push ${a.path} ${a.why} ${v(a.local)} ${v(a.remote)}`;
+      case "delete-local": case "park-local": return `${a.kind} ${a.path} ${v(a.local)}`;
+      case "delete-remote": return `${a.kind} ${a.path} ${v(a.remote)}`;
+      case "adopt": return `adopt ${a.path} ${a.ver.sha256}:${a.ver.exec ? 1 : 0}`;
+      default: return `${a.kind} ${a.path}`;
+    }
+  });
+  return sha256(Buffer.from(norm.join("\n")));
+}
+
+/** Single-instance guard for cycles (once vs. daemon). mkdir is atomic; a dead owner's lock is reclaimed. */
+async function acquireCycleLock(stateDir: string): Promise<() => Promise<void>> {
+  const dir = path.join(stateDir, "cycle.lock");
+  await mkdir(stateDir, { recursive: true, mode: 0o700 });
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      await mkdir(dir);
+      await writeFile(path.join(dir, "pid"), String(process.pid));
+      return async () => {
+        await rm(dir, { recursive: true, force: true });
+      };
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
+      const pid = Number(await readFile(path.join(dir, "pid"), "utf8").catch(() => "0"));
+      let alive = false;
+      if (pid > 0) {
+        try {
+          process.kill(pid, 0);
+          alive = true;
+        } catch {
+          alive = false;
+        }
+      }
+      if (alive) throw new CycleBusy(`another hsync cycle is running (pid ${pid})`);
+      await rm(dir, { recursive: true, force: true });
+    }
+  }
+  throw new CycleBusy("could not take the cycle lock");
+}
+
+function toVers(files: Record<string, { sha256: string; exec: boolean; mtime: number }>): Map<string, Ver> {
+  const m = new Map<string, Ver>();
+  for (const [p, f] of Object.entries(files)) if (p.startsWith("skills/")) m.set(p, { sha256: f.sha256, exec: f.exec, mtime: f.mtime });
+  return m;
+}
+
+export async function readClientStatus(s: Settings): Promise<HostStatus> {
+  try {
+    return JSON.parse(await readFile(path.join(s.stateDir, "status.json"), "utf8")) as HostStatus;
+  } catch {
+    return { host: s.host, conflicts: 0, overLimit: 0, lastSync: null, lastError: null };
+  }
+}
+
+/** Record this client's status locally and report it to the hub (best effort). */
+export async function reportStatus(s: Settings, hub: HubClient | null, patch: Partial<HostStatus>): Promise<HostStatus> {
+  const prev = await readClientStatus(s);
+  const own = await new HubState(s).hubOwnStatus(); // counts conflicts/skills and conflicts/memories
+  const st: HostStatus = { ...prev, host: s.host, conflicts: own.conflicts, overLimit: own.overLimit, ...patch };
+  await atomicWrite(path.join(s.stateDir, "status.json"), Buffer.from(JSON.stringify(st, null, 2) + "\n"), 0o600);
+  if (hub) await hub.putStatus(st).catch(() => undefined);
+  return st;
+}
+
+export async function runCycle(s: Settings, o: CycleOptions = {}): Promise<CycleResult> {
+  if (s.role !== "client") throw new Error(`state dir is configured as ${s.role}; cycles run on the client`);
+  const log = o.logger ?? nullLogger;
+  const print = o.print ?? (() => undefined);
+  const now = o.now ?? (() => Date.now());
+  const release = await acquireCycleLock(s.stateDir);
+  try {
+    let hub = o.hub;
+    if (!hub) {
+      if (!s.hubUrl) throw new Error("config.json has no hubUrl");
+      hub = new HubClient(s.hubUrl, (await readFile(s.tokenPath, "utf8")).trim());
+    }
+    const base = await loadBase(s.baseDir);
+    const firstSync = base === null;
+    if (firstSync && !o.dryRun && !o.firstSync) {
+      throw new FirstSyncRequired(
+        'no base snapshot yet: run "hsync once --dry-run" to review the first sync, then "hsync once --first-sync"',
+      );
+    }
+    if (!firstSync && o.firstSync) throw new FirstSyncRequired("--first-sync given but this client has already synced");
+
+    const manifest: Manifest = await hub.manifest();
+    const scan = await new HomeScanner(s.hermesHome, s.bundledSkillsDir).scan();
+    const local = toVers(scan.files);
+    const remote = toVers(manifest.files);
+    const scope = computeScope(
+      { files: new Set(local.keys()), pristineDirs: new Set(scan.bundledPristine), pristineLoose: new Set(scan.bundledPristineLoose) },
+      { files: new Set(remote.keys()), pristineDirs: new Set(manifest.bundledPristine), pristineLoose: new Set(manifest.bundledPristineLoose) },
+      { dirs: new Set(base?.scopeDirs ?? []), loose: new Set(base?.scopeLoose ?? []) },
+    );
+    const baseMap = base ? new Map(Object.entries(base.skills)) : null;
+    const actions = planSkills({
+      local, remote, base: baseMap, inScope: scope.inScope, owner: scope.owner, remoteDirs: scope.remoteDirs,
+      now: now(), busyWindowMs: o.busyWindowMs,
+    });
+
+    const counts: Record<string, number> = {};
+    for (const a of actions) counts[category(a)] = (counts[category(a)] ?? 0) + 1;
+    const result: CycleResult = {
+      firstSync, dryRun: !!o.dryRun, counts, changes: 0, conflicts: [], skipped: [],
+      excluded: { localDot: scan.excludedCount, hubDot: manifest.excludedCount ?? null }, baseSaved: false,
+    };
+    const digest = planDigest(actions);
+    const planFile = path.join(s.stateDir, FIRST_SYNC_PLAN);
+
+    if (o.dryRun) {
+      print(`${firstSync ? "first sync" : "sync"} plan against hub ${manifest.host} (${s.hubUrl ?? "hub"}), hermes home ${s.hermesHome}`);
+      for (const a of actions) {
+        if (a.kind === "excluded" || a.kind === "adopt" || a.kind === "forget") continue;
+        print(`  ${category(a).padEnd(16)} ${a.path}${"why" in a ? `  (${a.why})` : ""}`);
+      }
+      const order = firstSync
+        ? ["copy-down", "copy-up", "identical", "hub-wins", "excluded-bundled", "defer"]
+        : ["pull", "push", "delete-local", "delete-remote", "conflict", "identical", "defer", "excluded-bundled"];
+      const line = order.map((k) => `${k}=${counts[k] ?? 0}`).join(" ");
+      print(`counts: ${line} excluded-dot(local)=${scan.excludedCount} excluded-dot(hub)=${manifest.excludedCount ?? "n/a"}`);
+      if (firstSync) {
+        await atomicWrite(planFile, Buffer.from(JSON.stringify({ digest, at: new Date(now()).toISOString(), counts }, null, 2) + "\n"), 0o600);
+        print('to apply exactly this plan: hsync once --first-sync');
+      }
+      return result;
+    }
+
+    if (firstSync) {
+      let saved: { digest?: string } = {};
+      try {
+        saved = JSON.parse(await readFile(planFile, "utf8")) as { digest?: string };
+      } catch {
+        throw new FirstSyncRequired('run "hsync once --dry-run" first; --first-sync applies the plan it showed');
+      }
+      if (saved.digest !== digest) {
+        throw new FirstSyncRequired('the plan changed since the last dry-run; run "hsync once --dry-run" again and review it');
+      }
+    }
+
+    const skillsRoot = path.join(s.hermesHome, "skills");
+    const abs = (p: string) => path.join(s.hermesHome, ...p.split("/"));
+    const nextBase = new Map<string, BaseVer>(baseMap ?? []);
+    const ts = () => Math.floor(now() / 1000);
+    const skip = async (p: string, why: string) => {
+      result.skipped.push({ path: p, why });
+      await log.info("skip", { path: p, why });
+    };
+
+    /** Local bytes if the file still has `sha`; null if it changed or vanished. */
+    const readLocal = async (p: string, sha: string): Promise<Buffer | null> => {
+      const d = await checkOnDisk(s.hermesHome, p);
+      if (!d.ok || !d.exists) return null;
+      const data = await readFile(d.abs);
+      return sha256(data) === sha ? data : null;
+    };
+
+    const park = async (p: string, data: Uint8Array, host: string): Promise<string> => {
+      // conflicts/skills/<path within skills/>.conflict-<host>-<ts> (SPEC §6.1)
+      const dest = path.join(s.conflictsDir, ...`${p}.conflict-${host}-${ts()}`.split("/"));
+      await atomicWrite(dest, data, 0o600);
+      result.conflicts.push(path.relative(s.conflictsDir, dest));
+      return dest;
+    };
+
+    /** Replace or create a local file, provided it is still exactly `expect`. */
+    const writeLocal = async (p: string, data: Uint8Array, exec: boolean, expect: Ver | null): Promise<boolean> => {
+      const d = await checkOnDisk(s.hermesHome, p);
+      if (!d.ok) { await skip(p, `refused: ${d.reason}`); return false; }
+      if (d.exists) {
+        if (!expect || sha256(await readFile(d.abs)) !== expect.sha256) { await skip(p, "changed locally during cycle"); return false; }
+        await snapshotToHistory(s.historyDir, p, d.abs);
+      } else if (expect) {
+        { await skip(p, "vanished locally during cycle"); return false; }
+      }
+      const mode = d.exists ? withExec(d.stat.mode, exec) : exec ? 0o755 : 0o644;
+      await atomicWrite(abs(p), data, mode);
+      return true;
+    };
+
+    const removeLocal = async (p: string, expect: Ver): Promise<boolean> => {
+      const d = await checkOnDisk(s.hermesHome, p);
+      if (!d.ok || !d.exists) { await skip(p, "vanished locally during cycle"); return false; }
+      if (sha256(await readFile(d.abs)) !== expect.sha256) { await skip(p, "changed locally during cycle"); return false; }
+      await snapshotToHistory(s.historyDir, p, d.abs);
+      await unlink(d.abs);
+      await pruneEmptyDirs(path.dirname(d.abs), skillsRoot);
+      return true;
+    };
+
+    for (const a of actions) {
+      const p = a.path;
+      switch (a.kind) {
+        case "adopt":
+          nextBase.set(p, a.ver);
+          break;
+        case "forget":
+        case "excluded":
+          nextBase.delete(p);
+          break;
+        case "defer":
+          await skip(p, "busy (modified < 2 s ago)");
+          break;
+        case "pull": {
+          const got = await hub.getFile(p);
+          if (!got || got.sha256 !== a.remote.sha256 || sha256(got.data) !== a.remote.sha256) {
+            await skip(p, "changed on hub since manifest");
+            break;
+          }
+          let parked: string | undefined;
+          if (a.parkLocal && a.local) {
+            const mine = await readLocal(p, a.local.sha256);
+            if (!mine) {
+              await skip(p, "changed locally during cycle");
+              break;
+            }
+            parked = await park(p, mine, s.host);
+          }
+          if (!(await writeLocal(p, got.data, a.remote.exec, a.local))) break;
+          nextBase.set(p, { sha256: a.remote.sha256, exec: a.remote.exec });
+          result.changes++;
+          await log.info(a.parkLocal ? "conflict" : "pull", {
+            path: p, why: a.why, from: a.local?.sha256 ?? "absent", to: a.remote.sha256,
+            loser: parked ? path.relative(s.conflictsDir, parked) : undefined,
+          });
+          break;
+        }
+        case "push": {
+          const data = await readLocal(p, a.local.sha256);
+          if (!data) {
+            await skip(p, "changed locally during cycle");
+            break;
+          }
+          let parked: string | undefined;
+          if (a.parkRemote && a.remote) {
+            const theirs = await hub.getFile(p);
+            if (!theirs || theirs.sha256 !== a.remote.sha256) {
+              await skip(p, "changed on hub since manifest");
+              break;
+            }
+            parked = await park(p, theirs.data, manifest.host);
+          }
+          const r = await hub.putFile(p, data, a.remote ? a.remote.sha256 : "absent", a.local.exec);
+          if (!r.ok) {
+            if (parked) {
+              await rm(parked, { force: true });
+              result.conflicts.pop();
+            }
+            await skip(p, `hub ${r.status}`);
+            break;
+          }
+          nextBase.set(p, { sha256: a.local.sha256, exec: a.local.exec });
+          result.changes++;
+          await log.info(a.parkRemote ? "conflict" : "push", {
+            path: p, why: a.why, from: a.remote?.sha256 ?? "absent", to: a.local.sha256,
+            loser: parked ? path.relative(s.conflictsDir, parked) : undefined,
+          });
+          break;
+        }
+        case "delete-local":
+          if (await removeLocal(p, a.local)) {
+            nextBase.delete(p);
+            result.changes++;
+            await log.info("delete-local", { path: p, sha: a.local.sha256 });
+          }
+          break;
+        case "delete-remote": {
+          const r = await hub.deleteFile(p, a.remote.sha256);
+          if (!r.ok) {
+            await skip(p, `hub ${r.status}`);
+            break;
+          }
+          nextBase.delete(p);
+          result.changes++;
+          await log.info("delete-remote", { path: p, sha: a.remote.sha256 });
+          break;
+        }
+        case "park-local": {
+          const mine = await readLocal(p, a.local.sha256);
+          if (!mine) {
+            await skip(p, "changed locally during cycle");
+            break;
+          }
+          const parked = await park(p, mine, s.host);
+          if (!(await removeLocal(p, a.local))) {
+            await rm(parked, { force: true });
+            result.conflicts.pop();
+            break;
+          }
+          nextBase.delete(p);
+          result.changes++;
+          await log.info("conflict", { path: p, why: a.why, from: a.local.sha256, to: "absent", loser: path.relative(s.conflictsDir, parked) });
+          break;
+        }
+      }
+    }
+
+    // First sync is all-or-nothing for the base: if anything was skipped, the next run re-plans
+    // from scratch under the first-sync rules (they are idempotent for what already succeeded).
+    if (!firstSync || result.skipped.length === 0) {
+      const b: Omit<Base, "version" | "updatedAt"> = {
+        skills: Object.fromEntries([...nextBase].sort(([x], [y]) => (x < y ? -1 : 1))),
+        scopeDirs: scope.scopeDirs,
+        scopeLoose: scope.scopeLoose,
+      };
+      await saveBase(s.baseDir, b);
+      result.baseSaved = true;
+      if (firstSync) await rm(planFile, { force: true });
+    }
+    for (const c of result.conflicts) await log.warn("conflict-file", { file: c });
+    await log.info(result.changes === 0 ? "0 changes" : "cycle", {
+      changes: result.changes, skipped: result.skipped.length || undefined, conflicts: result.conflicts.length || undefined,
+    });
+    await reportStatus(s, hub, {
+      lastSync: firstSync && !result.baseSaved ? null : new Date(now()).toISOString(),
+      lastError: firstSync && !result.baseSaved ? `first sync incomplete: ${result.skipped.length} skipped` : null,
+    });
+    return result;
+  } finally {
+    await release();
+  }
+}
+

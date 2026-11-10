@@ -17,6 +17,8 @@ export type ScanResult = {
   bundledPristineLoose: string[];
   /** Allowlisted-looking paths that were refused (symlink, too big, unreadable). */
   skipped: Array<{ path: string; reason: string }>;
+  /** Files under skills/ outside the allowlist (dot paths, venv, caches, locks): never synced. */
+  excludedCount: number;
 };
 
 type CacheEntry = { sig: string; sha: string };
@@ -32,6 +34,15 @@ export class HomeScanner {
     const skipped: ScanResult["skipped"] = [];
     const seen = new Set<string>();
     const sigParts: string[] = [];
+    let excludedCount = 0;
+    const countFiles = async (abs: string): Promise<number> => {
+      let n = 0;
+      for (const e of await readdir(abs, { withFileTypes: true }).catch(() => [])) {
+        if (e.isDirectory()) n += await countFiles(path.join(abs, e.name));
+        else n++;
+      }
+      return n;
+    };
 
     const consider = async (rel: string, st: Stats) => {
       if (classifyPath(rel).kind === "rejected") return;
@@ -80,8 +91,13 @@ export class HomeScanner {
         }
         if (st.isDirectory()) {
           // Directory segments are judged by the same allowlist rule as files under them.
-          if (classifyPath(`${childRel}/x`).kind === "rejected") continue;
+          if (classifyPath(`${childRel}/x`).kind === "rejected") {
+            excludedCount += await countFiles(childAbs);
+            continue;
+          }
           await walk(childAbs, childRel);
+        } else if (classifyPath(childRel).kind === "rejected") {
+          excludedCount++;
         } else {
           await consider(childRel, st);
         }
@@ -105,6 +121,6 @@ export class HomeScanner {
       const loose = [...cls.looseFiles].filter(([, v]) => v.pristine).map(([f]) => `skills/${f}`);
       this.bundled = { sig, pristine: pristine.sort(), loose: loose.sort() };
     }
-    return { files, bundledPristine: this.bundled.pristine, bundledPristineLoose: this.bundled.loose, skipped };
+    return { files, bundledPristine: this.bundled.pristine, bundledPristineLoose: this.bundled.loose, skipped, excludedCount };
   }
 }

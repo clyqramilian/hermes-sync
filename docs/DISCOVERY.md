@@ -101,7 +101,29 @@ This explains the earlier numbers. All 13 differing non-dot files are pelle's 5 
 5. Consequence, accepted: an official optional skill installed on one machine does not appear on the other. You install it there with Hermes. A synced modified bundled skill is seen by the receiving Hermes as user-modified (its origin hash differs), so Hermes stops updating it there too, which is the correct outcome.
 6. The classifier reimplements Hermes's `dir_hash` and `read_skill_name` in TypeScript and is tested against the Python implementation on fixtures.
 
-## 8. First sync, predicted (item 11)
+## 8. First sync (item 11)
+
+### Actual run, 2026-11-10
+
+Run with `hsync once --dry-run` (milestone 4 build) from a scratch copy of the Mac's `~/.hermes/skills`, against the scratch hub on pelle (`~/hsync-scratch`, hub at `e76c29b`) over the tailnet:
+
+| category | files |
+|---|---|
+| copy-down | 36 |
+| copy-up | 0 |
+| identical | 37 |
+| hub-wins | 14 |
+| excluded-bundled | 307 |
+| excluded-dot | Mac 2, hub n/a (the `e76c29b` hub predates the `excludedCount` field; predicted 29) |
+
+This matches the prediction below exactly, including the dir-level hub-wins of `hermes-agent/references/projects-and-folders.md`.
+
+`hsync once --first-sync` then applied it:
+- 50 changes, with the 14 Mac versions parked in `conflicts/skills/` and none in `skills/`.
+- The next cycle logged `0 changes`.
+- The hub received the Mac's status (14 conflicts) and wrote `NEEDS_ATTENTION`.
+
+### Prediction (written before the dry-run existed)
 
 This is a simulation from the classifier and hashes above, using the rules in SPEC §6.5. It will be replaced by the real `hsync once --dry-run --first-sync` output when that command exists (milestone 7).
 
