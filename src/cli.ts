@@ -20,6 +20,8 @@ import { HubState } from "./hub/state.js";
 import { CachedWhois, TailscaleCliWhois } from "./hub/whois.js";
 import { CycleBusy, FirstSyncRequired, reportStatus, runCycle } from "./client/cycle.js";
 import { HubClient, HubError, HubUnreachableError } from "./client/hub.js";
+import { ApplyError, applyCandidate, describeEntry } from "./client/conflictsCmd.js";
+import { conflictId, Ledger } from "./conflicts.js";
 
 const BOOL_FLAGS = new Set(["json", "force", "dry-run", "first-sync", "help"]);
 
@@ -65,7 +67,9 @@ const USAGE = `usage: hsync <command> [flags]
   init --role client --hub <url>          (reads the hub's token from stdin)
   serve [--bind <ip>] [--port n] [--tailscale-bin <path>]
   status [--json]
-  client | once [--dry-run] [--first-sync] | conflicts | restore <file> | install-service   (later milestones)
+  conflicts [--json] | conflicts --ack <id|all> | conflicts --apply <id>
+  once [--dry-run] [--first-sync]
+  client | restore <file> | install-service   (later milestones)
 
 global: --state-dir <dir> (default ~/.hermes-sync)  --hermes-home <dir>  --bundled-skills-dir <dir>`;
 
@@ -208,7 +212,13 @@ async function cmdOnce(a: Args): Promise<number> {
     if (!r.dryRun) {
       const c = Object.entries(r.counts).filter(([k]) => k !== "excluded-bundled").map(([k, v]) => `${k}=${v}`).join(" ");
       console.log(`${r.changes} changes${c ? ` (${c})` : ""}${r.skipped.length ? `, ${r.skipped.length} skipped (next cycle retries)` : ""}`);
-      for (const f of r.conflicts) console.log(`conflict: loser saved as ${f}`);
+      for (const f of r.conflicts) {
+        if (f.startsWith("memories/")) {
+          console.log(`memory over limit: nothing written; the exact merged text is in conflicts/${f}`);
+          console.log(`  prune entries there and run "hsync conflicts --apply ${conflictId(f)}", or prune in Hermes and let the next cycle merge`);
+        } else console.log(`conflict: loser saved as conflicts/${f} (id ${conflictId(f)})`);
+      }
+      if (r.info.length) console.log(`${r.info.length} first-sync item(s) parked for review (no alert): hsync conflicts`);
       if (r.firstSync && !r.baseSaved) {
         console.log("first sync incomplete; review with --dry-run and run --first-sync again");
         return 1;
@@ -228,6 +238,51 @@ async function cmdOnce(a: Args): Promise<number> {
     }
     throw e;
   }
+}
+
+async function cmdConflicts(a: Args): Promise<number> {
+  const s = await loadSettings(overrides(a.flags));
+  const ack = str(a.flags, "ack");
+  const apply = str(a.flags, "apply");
+  if (apply) {
+    if (s.role !== "client") throw new ConfigError("--apply runs on the client");
+    try {
+      console.log(await applyCandidate(s, new HubClient(s.hubUrl!, await readToken(s.tokenPath)), apply, fileLogger(s.logPath)));
+    } catch (e) {
+      if (e instanceof ApplyError || e instanceof HubUnreachableError || e instanceof HubError) {
+        console.error(`hsync: ${e.message}`);
+        return 1;
+      }
+      throw e;
+    }
+    await reportStatus(s, new HubClient(s.hubUrl!, await readToken(s.tokenPath)), {});
+    return 0;
+  }
+  const ledger = await Ledger.load(s.stateDir, s.conflictsDir);
+  if (ack) {
+    let n: number;
+    try {
+      n = ledger.ack(ack);
+    } catch (e) {
+      console.error(`hsync: ${(e as Error).message}`);
+      return 1;
+    }
+    await ledger.save();
+    console.log(`acknowledged ${n} item(s); the files stay in ${s.conflictsDir}`);
+    if (s.role === "client") await reportStatus(s, new HubClient(s.hubUrl!, await readToken(s.tokenPath)), {});
+    else await new HubState(s).refreshNeedsAttention();
+    return 0;
+  }
+  const all = ledger.list();
+  if (a.flags.json === true) {
+    console.log(JSON.stringify(all.map((e) => ({ ...e, open: ledger.isOpen(e) })), null, 2));
+    return 0;
+  }
+  if (all.length === 0) console.log("no conflicts");
+  for (const e of all) console.log(describeEntry(ledger, e));
+  const c = ledger.counts();
+  console.log(`open: conflicts=${c.conflicts} overLimit=${c.overLimit}  info=${c.info}`);
+  return 0;
 }
 
 async function cmdStatus(a: Args): Promise<number> {
@@ -268,8 +323,9 @@ export async function main(argv: string[]): Promise<number> {
         return await cmdStatus(a);
       case "once":
         return await cmdOnce(a);
-      case "client":
       case "conflicts":
+        return await cmdConflicts(a);
+      case "client":
       case "restore":
       case "install-service":
         console.error(`hsync ${a.cmd}: not implemented yet (later milestone)`);

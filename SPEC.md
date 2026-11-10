@@ -65,12 +65,19 @@ Memory files are entries separated by a line containing only `§`. Entry order i
 1. Parse each file into entries (trim whitespace). Key each entry by sha256 of its trimmed text.
 2. Merge with the base snapshot: result = (base entries minus entries removed on either side) union (entries added on either side). An edited entry counts as remove plus add, so an edit on one side and a different edit on the other yields both versions. Mark such near-duplicates (normalized text similarity above 0.8) in the sync log for review; do not auto-resolve.
    - Output order must not depend on which machine computes the merge. Otherwise the two sides produce different bytes and ping-pong forever. Order: surviving base entries in base order, then newly added entries sorted by their sha256 (hex, ascending). Never "local first". Exact duplicates collapse to one.
+   - When one side is unchanged since base (same entries, same order), the result is the other side verbatim. This rule is symmetric too.
+   - A file missing on one side, while a base exists, counts as unchanged rather than as "every entry deleted"; the merge then restores it.
+   - Apply order: push to the hub (`If-Match`) first, then re-take the local lock, verify the file is still what was read, snapshot it and commit. Hermes's lock is never held across a network call. The base advances only when both sides hold the merged bytes.
    - Test: merging with sides (A, B) and with sides (B, A) gives byte-identical output.
 3. Hermes enforces hard character limits: `MEMORY.md` 2200, `USER.md` 1375. Read them from `config.yaml` keys `memory.memory_char_limit` and `memory.user_char_limit`, defaulting to these numbers.
    - Hermes measures `len("\n§\n".join(entries))` in Python, which counts Unicode code points (in JS: `[...s].length`, never `.length` or bytes).
    - The effective limit is `min(local, hub)`; the hub publishes its limits in the manifest.
    - A merged entry longer than the whole-file limit counts as over-limit as well (Hermes treats that as drift and refuses further writes).
-   - If the merged result exceeds the limit, do not write it. Keep both local files as they are, write `~/.hermes-sync/conflicts/<file>-<timestamp>.md` containing the merged candidate, and emit a notification (section 9). Never truncate.
+   - If the merged result exceeds the limit, do not write it.
+   - The candidate in `conflicts/memories/<file>-<ts>.md` is exactly the merged bytes that would have been written: canonical, no trailing newline.
+   - A repeat cycle that produces the same candidate does not write a second file or re-alert.
+   - To resolve, either prune entries in Hermes on either machine and let the next cycle merge, or prune the candidate and run `hsync conflicts --apply <id>`.
+   - `--apply` is refused if either side changed since the candidate was made, or if the candidate is still over the limit. When it goes through, both sides get exactly the candidate and it becomes the base, so pruned entries stay gone. Keep both local files as they are, write `~/.hermes-sync/conflicts/<file>-<timestamp>.md` containing the merged candidate, and emit a notification (section 9). Never truncate.
 4. Write with the same locking Hermes uses (`hermes-agent/tools/memory_tool_store.py`, `_file_lock`): `fcntl.flock(fd, LOCK_EX)` on the separate file `<name>.md.lock` (mode 0600), with the memory file itself replaced atomically. Node has no flock, and mkdir-based lockfiles do not interoperate, so a small bundled python3 helper (stdlib `fcntl` only, compatible with Python 3.9) does it. One lock session covers read, merge and rename, so a Hermes write cannot slip in between:
    - The helper opens `<name>.md.lock` (`O_RDWR|O_CREAT|O_NOFOLLOW`, 0600) and takes `LOCK_EX` with a timeout (default 5 s, polling `LOCK_EX|LOCK_NB`).
    - It prints the current file bytes and their sha256.
@@ -110,7 +117,8 @@ Memory files are entries separated by a line containing only `§`. Entry order i
    - Differing: hub wins. The Mac version is saved to `~/.hermes-sync/conflicts/` and reported.
    - Hub wins applies per in-scope skill directory: files only on the Mac inside a skill dir that exists on the hub go to `conflicts/` and are not pushed.
    - Only on the Mac, in a dir the hub does not have: copy up.
-   - Memory: hub wins too. The Mac's entries not on the hub are saved to `conflicts/` and not merged.
+   - Memory: hub wins too. The Mac's entries not on the hub are saved to `conflicts/memories/<file>.first-sync-<host>-<ts>.md` as a `first-sync` (info) item and are not merged.
+   - Memory first sync is decided per file, by whether a memory base exists. Copy-down, copy-up and identical need no flag. A hub-wins that sets local entries aside needs the dry-run plus `--first-sync`, like the skills first sync.
    - The dry-run prints counts by category: copy-down, copy-up, identical, hub-wins, excluded-bundled, excluded-dot. Record the first real run's counts in `docs/DISCOVERY.md` §8.
 
 ## 7. Behaviour that must hold
@@ -129,6 +137,14 @@ Memory files are entries separated by a line containing only `§`. Entry order i
 ## 9. Notifications
 
 1. On any memory over-limit conflict or any skills conflict, write one line to `sync.log` and print it in `hsync status`.
+   - Every parked file gets an entry in the conflict ledger `~/.hermes-sync/conflicts.json`, with a kind:
+     - `conflict`: a skills conflict from a normal cycle;
+     - `over-limit`: a memory candidate;
+     - `first-sync`: a hub-wins loser of the first sync.
+   - Alerts (the `conflicts` and `overLimit` counts in status, and `NEEDS_ATTENTION`) count only `conflict` and `over-limit` entries that are not acknowledged, not resolved, and whose file still exists.
+   - `first-sync` entries are info only. They are expected, are kept for review, and never alert, so a first sync does not trigger a DM.
+   - `hsync conflicts --ack <id|all>` acknowledges entries. The files stay in `conflicts/`.
+   - An over-limit entry resolves itself as soon as a merge of that file fits, or when it is applied or superseded by a newer candidate.
 2. Clients report to the hub through `PUT /status` after every cycle. The hub's own unresolved items are the files under its `conflicts/skills/` (conflicts) and `conflicts/memories/` (overLimit). The hub writes a heartbeat (`hub.json`) every 60 s; if it is older than 5 min, status reports the hub with `lastError: "hub not running"`. The hub keeps the latest status per host and writes `~/.hermes-sync/NEEDS_ATTENTION` while any client, or the hub itself, has unresolved items (and removes it when none remain). On the hub, `hsync status --json` returns the union plus one entry per host. A client not seen for more than 24 h is reported with `lastError: "stale"`. A Hermes cron job on pelle turns that into a Chat DM; do not build a messaging integration.
 
 ## 10. CLI
@@ -136,7 +152,8 @@ Memory files are entries separated by a line containing only `§`. Entry order i
 1. `hsync init --role hub|client --hub <url>` creates config and token (on the client, takes the token from stdin). On the hub it prompts for `allowedTailnetLogin`.
 2. Global flags for every command: `--state-dir` (default `~/.hermes-sync`), `--hermes-home` (overrides `hermesHome`; every read, write, lock and `config.yaml` lookup follows it), `--bundled-skills-dir`. `serve` also takes `--bind`, `--port`, `--tailscale-bin`.
 3. `hsync serve`, `hsync client`, `hsync once` (single cycle, exit 0/1), `hsync status`, `hsync conflicts`, `hsync restore <history-file>`, `hsync install-service`.
-4. `hsync once --dry-run` prints what each cycle would pull, push, delete and conflict on, without writing anything. `hsync once --first-sync` performs the first sync (section 6.5).
+4. `hsync conflicts [--json]` lists ledger entries (id, state, kind, path, file); `--ack <id|all>` acknowledges; `--apply <id>` applies a pruned over-limit memory candidate.
+5. `hsync once --dry-run` prints what each cycle would pull, push, delete and conflict on, without writing anything. `hsync once --first-sync` performs the first sync (section 6.5).
 
 ## 11. Milestones (each ends in a runnable check)
 

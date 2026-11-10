@@ -1,8 +1,9 @@
 // Hub-side state in the state dir: tombstones, per-client status, hub heartbeat, NEEDS_ATTENTION
 // (SPEC §4.2, §6.1, §9). All files are small JSON, written atomically.
-import { readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { readFile, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { atomicWrite } from "../fsutil.js";
+import { Ledger } from "../conflicts.js";
 import type { Settings } from "../config.js";
 
 export const TOMBSTONE_TTL_MS = 30 * 24 * 3600 * 1000;
@@ -93,14 +94,15 @@ export class HubState {
     await writeJson(this.heartbeatPath, { at: new Date(this.now()).toISOString(), lastError });
   }
 
-  /** The hub's own unresolved items: files under conflicts/skills and conflicts/memories. */
+  /** The hub's own open items, from its conflict ledger (acknowledged and first-sync items don't count). */
   async hubOwnStatus(): Promise<HostStatus & { seenAt: string | null }> {
     const hb = await readJson<{ at?: string; lastError?: string | null } | null>(this.heartbeatPath, null);
     const running = hb?.at && this.now() - Date.parse(hb.at) <= HUB_HEARTBEAT_STALE_MS;
+    const c = (await Ledger.load(this.s.stateDir, this.s.conflictsDir)).counts();
     return {
       host: this.s.host,
-      conflicts: await countFiles(path.join(this.s.conflictsDir, "skills")),
-      overLimit: await countFiles(path.join(this.s.conflictsDir, "memories")),
+      conflicts: c.conflicts,
+      overLimit: c.overLimit,
       lastSync: null,
       lastError: running ? (hb?.lastError ?? null) : "hub not running",
       seenAt: hb?.at ?? null,
@@ -146,21 +148,4 @@ export class HubState {
     }
     return needs;
   }
-}
-
-async function countFiles(dir: string): Promise<number> {
-  let n = 0;
-  let names: string[];
-  try {
-    names = await readdir(dir);
-  } catch {
-    return 0;
-  }
-  for (const name of names) {
-    const p = path.join(dir, name);
-    const st = await stat(p).catch(() => null);
-    if (st?.isDirectory()) n += await countFiles(p);
-    else if (st?.isFile()) n++;
-  }
-  return n;
 }

@@ -12,7 +12,8 @@ Syncs Hermes memory (`memories/MEMORY.md`, `memories/USER.md`) and skills betwee
 | 2 Allowlist, path safety, memory format, bundled classifier, lock helper | done |
 | 3 Hub API, token auth, Tailscale whois | done, verified on pelle |
 | 4 Client skills sync (`hsync once`, `--dry-run`, `--first-sync`) | done, verified against the scratch hub |
-| 5–7 Memory merge, watcher/services, conflicts/restore | not started |
+| 5 Memory merge, conflict ledger (`hsync conflicts --ack/--apply`) | done, verified against the scratch hub |
+| 6–7 Watcher/backoff/services, restore | not started |
 
 ## Requirements
 
@@ -58,7 +59,21 @@ node dist/src/cli.js once                # one cycle; exit 0 on success, 1 on er
 node dist/src/cli.js status [--json]
 ```
 
-The first sync never uses mtimes. Where the two sides differ, the hub wins and the Mac's version goes to `~/.hermes-sync/conflicts/skills/`. After that, each cycle does a three-way merge against the base snapshot in `~/.hermes-sync/base/skills.json`; conflicts are resolved by newer mtime, and the loser is saved under `conflicts/`, never in `skills/`. Memory files are not synced until milestone 5.
+The first sync never uses mtimes. Where the two sides differ, the hub wins and the Mac's version goes to `~/.hermes-sync/conflicts/skills/`. After that, each cycle does a three-way merge against the base snapshot in `~/.hermes-sync/base/skills.json`; conflicts are resolved by newer mtime, and the loser is saved under `conflicts/`, never in `skills/`. Memory files are merged entry by entry (SPEC §5):
+- Entries removed on either side are removed; entries added on either side are kept.
+- An entry edited on both sides keeps both versions, and the sync log gets a `near-duplicate` line.
+- The result is the same bytes on both machines.
+- If the merge would exceed the Hermes char limit (the smaller of the two machines' `config.yaml` limits), nothing is written. The exact merged text goes to `~/.hermes-sync/conflicts/memories/<file>-<ts>.md` and `overLimit` alerts. To resolve, either prune entries in Hermes and let the next cycle merge, or prune the candidate file and run `hsync conflicts --apply <id>`.
+
+### Conflicts and alerts
+
+```sh
+node dist/src/cli.js conflicts             # id, state (OPEN/acked/resolved/info), kind, path, parked file
+node dist/src/cli.js conflicts --ack <id>  # or --ack all: stop alerting, keep the file
+node dist/src/cli.js conflicts --apply <id>
+```
+
+Only open `conflict` and `over-limit` items count toward `NEEDS_ATTENTION`. First-sync hub-wins items are recorded as info and never alert.
 
 ## API (hub)
 

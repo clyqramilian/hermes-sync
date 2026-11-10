@@ -167,11 +167,15 @@ describe("client first sync", () => {
     assert.deepEqual((await listFiles(w.s.historyDir)).map((f) => f.replace(/\.\d+$/, "")), [
       "skills/cat/modified/SKILL.md", "skills/cat/modified/references/new-upstream.md",
     ]);
-    // Status reached the hub.
+    // Expected first-sync losers are info: recorded, kept, but no alert (no DM on every first sync).
+    assert.deepEqual(r.conflicts, []);
+    assert.equal(r.info.length, 2);
+    const ledger = JSON.parse(await readFile(path.join(w.s.stateDir, "conflicts.json"), "utf8")) as { entries: Array<{ kind: string }> };
+    assert.deepEqual(ledger.entries.map((e) => e.kind), ["first-sync", "first-sync"]);
     const clients = JSON.parse(await readFile(path.join(w.hubSettings.stateDir, "clients.json"), "utf8"));
-    assert.equal(clients.mac.conflicts, 2);
+    assert.equal(clients.mac.conflicts, 0);
     assert.equal(clients.mac.lastError, null);
-    assert.equal(existsSync(w.hubSettings.needsAttentionPath), true);
+    assert.equal(existsSync(w.hubSettings.needsAttentionPath), false);
   });
 
   test("idempotent: the next cycle changes nothing and logs 0 changes", async () => {
@@ -307,12 +311,6 @@ describe("client steady state (milestone 4 checks)", () => {
   test("hub unreachable: clear error, nothing written", async () => {
     const dead = { ...w, hubUrl: "http://127.0.0.1:9" };
     await assert.rejects(runCycle(w.s, { hub: new HubClient(dead.hubUrl, TOKEN, 2000), busyWindowMs: 0 }), HubUnreachableError);
-  });
-
-  test("memory files are untouched in milestone 4", async () => {
-    await put(w.hubHome, "memories/MEMORY.md", "hub memory", 0o600);
-    await cycle(w);
-    assert.equal(has(w.macHome, "memories/MEMORY.md"), false);
   });
 
   test("finally: idempotent", async () => {
