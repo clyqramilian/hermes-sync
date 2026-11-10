@@ -259,18 +259,6 @@ export function memoryDigestLines(plans: MemoryPlan[]): string[] {
   return plans.map((p) => ("local" in p ? `memory ${p.file} ${p.kind} ${p.local.sha} ${p.remote.sha} ${sha256(p.result)}` : `memory ${p.file} ${p.kind}`));
 }
 
-export function describeMemoryPlan(p: MemoryPlan): string | null {
-  if (p.kind === "none") return null;
-  if (p.kind === "skip") return `  memory ${p.file}: skip (${p.why})`;
-  if (p.kind === "adopt" && !p.pushRemote && !p.writeLocal) return null;
-  const parts = [`  memory ${p.kind.padEnd(10)} ${p.file}`, `${p.chars}/${p.limit} chars`];
-  if (p.stats.added || p.stats.removed) parts.push(`+${p.stats.added} -${p.stats.removed} entries`);
-  if (p.localOnly.length) parts.push(`${p.localOnly.length} local-only entries parked`);
-  if (p.stats.nearDuplicates.length) parts.push(`${p.stats.nearDuplicates.length} near-duplicate pair(s)`);
-  if (p.kind !== "over-limit") parts.push(`${p.pushRemote ? "push" : ""}${p.pushRemote && p.writeLocal ? "+" : ""}${p.writeLocal ? "write local" : ""}` || "base only");
-  return parts.join(", ");
-}
-
 /** Whether this plan rewrites local memory in a way that drops local entries (needs --first-sync). */
 export function memoryNeedsFirstSyncGate(p: MemoryPlan): boolean {
   return p.kind === "hub-wins" && p.localOnly.length > 0;

@@ -19,7 +19,8 @@ import { loadBase, saveBase, type Base } from "./base.js";
 import { HubClient, type Manifest } from "./hub.js";
 import { category, planSkills, type Action, type BaseVer, type Ver } from "./plan.js";
 import { computeScope } from "./scope.js";
-import { applyMemory, describeMemoryPlan, memoryDigestLines, memoryNeedsFirstSyncGate, planMemory, type MemoryPlan } from "./memory.js";
+import { buildReport, formatReport, type PlanReport } from "./report.js";
+import { applyMemory, memoryDigestLines, memoryNeedsFirstSyncGate, planMemory, type MemoryPlan } from "./memory.js";
 import type { LockOptions } from "../memory/lock.js";
 
 export class FirstSyncRequired extends Error {}
@@ -33,6 +34,8 @@ export type CycleOptions = {
   print?: (line: string) => void;
   now?: () => number;
   busyWindowMs?: number;
+  /** Dry run: also list identical files (normally only counted). */
+  listIdentical?: boolean;
   /** Daemon mode: do not log "0 changes" for every quiet cycle (status.json lastCycleAt records it). */
   quietNoop?: boolean;
   /** Memory lock timeouts (default 5 s each). */
@@ -51,6 +54,8 @@ export type CycleResult = {
   excluded: { localDot: number; hubDot: number | null };
   baseSaved: boolean;
   memory: MemoryPlan[];
+  /** Dry runs only: the structured plan (what --json prints). */
+  report?: PlanReport;
 };
 
 const FIRST_SYNC_PLAN = "first-sync-plan.json";
@@ -177,23 +182,17 @@ export async function runCycle(s: Settings, o: CycleOptions = {}): Promise<Cycle
     const planFile = path.join(s.stateDir, FIRST_SYNC_PLAN);
 
     if (o.dryRun) {
-      print(`${firstSync ? "first sync" : "sync"} plan against hub ${manifest.host} (${s.hubUrl ?? "hub"}), hermes home ${s.hermesHome}`);
-      for (const a of actions) {
-        if (a.kind === "excluded" || a.kind === "adopt" || a.kind === "forget") continue;
-        print(`  ${category(a).padEnd(16)} ${a.path}${"why" in a ? `  (${a.why})` : ""}`);
-      }
-      const order = firstSync
-        ? ["copy-down", "copy-up", "identical", "hub-wins", "excluded-bundled", "defer"]
-        : ["pull", "push", "delete-local", "delete-remote", "conflict", "identical", "defer", "excluded-bundled"];
-      const line = order.map((k) => `${k}=${counts[k] ?? 0}`).join(" ");
-      print(`counts: ${line} excluded-dot(local)=${scan.excludedCount} excluded-dot(hub)=${manifest.excludedCount ?? "n/a"}`);
-      for (const p of memPlans) {
-        const d = describeMemoryPlan(p);
-        if (d) print(d);
-      }
+      const report = buildReport(actions, memPlans, {
+        firstSync, gated, hubHost: manifest.host, hubUrl: s.hubUrl ?? "hub", hermesHome: s.hermesHome,
+        dotLocal: scan.excludedCount, dotHub: manifest.excludedCount ?? null,
+      });
+      result.report = report;
+      for (const line of formatReport(report, { listIdentical: o.listIdentical })) print(line);
       if (gated) {
         await atomicWrite(planFile, Buffer.from(JSON.stringify({ digest, at: new Date(now()).toISOString(), counts }, null, 2) + "\n"), 0o600);
-        print('to apply exactly this plan: hsync once --first-sync');
+        print("nothing was written. To apply exactly this plan: hsync once --first-sync (refused if anything changes first)");
+      } else {
+        print("nothing was written (dry run)");
       }
       return result;
     }

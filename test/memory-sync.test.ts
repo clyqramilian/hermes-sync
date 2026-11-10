@@ -140,7 +140,7 @@ describe("memory sync: first sync", () => {
   test("Mac with its own entries: hub wins, Mac-only entries parked as info (no alert), gated by --first-sync", async () => {
     w = await world({ hubMem: ["shared", "pelle only"], macMem: ["shared", "mac only"] });
     const dry = await cycle(w, { dryRun: true });
-    assert.ok(dry.lines.some((l) => /memory hub-wins\s+memories\/MEMORY\.md.*1 local-only entries parked/.test(l)), dry.lines.join("\n"));
+    assert.ok(dry.lines.some((l) => /^  memory memories\/MEMORY\.md: hub wins \(write here\); .*1 local-only entries go to conflicts\/ \(info\)/.test(l)), dry.lines.join("\n"));
     const r = await cycle(w, { firstSync: true });
     assert.deepEqual(await readMem(w.macHome), ["shared", "pelle only"]);
     assert.deepEqual(r.info, [r.info.find((f) => f.startsWith("memories/MEMORY.md.first-sync-mac-"))!]);
@@ -182,6 +182,8 @@ describe("memory sync: SPEC milestone 5 checks", () => {
     assert.ok((await rawMem(w.macHome)).equals(await rawMem(w.hubHome)));
     assert.ok((await rawMem(w.macHome)).equals(serializeEntries(want)));
     assert.equal((await cycle(w)).changes, 0);
+    const dry = await cycle(w, { dryRun: true });
+    assert.ok(dry.lines.includes("  skills: no changes") && dry.lines.includes("  memory: no changes"), dry.lines.join("\n"));
   });
 
   test("an entry deleted on the Mac is gone on pelle", async () => {

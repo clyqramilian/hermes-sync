@@ -138,7 +138,10 @@ describe("client first sync", () => {
     // excluded-bundled: pristine (both sides), optional (hub only), DESCRIPTION.md (pristine both).
     assert.deepEqual(dry.counts, { "copy-down": 2, "copy-up": 1, "hub-wins": 2, "excluded-bundled": 3 });
     assert.equal(dry.excluded.hubDot, 3, ".usage.json, .locks/a.lock, .bundled_manifest");
-    assert.match(dry.lines.at(-2)!, /^counts: copy-down=2 copy-up=1 identical=0 hub-wins=2 excluded-bundled=3 defer=0 excluded-dot\(local\)=1 excluded-dot\(hub\)=3$/);
+    assert.match(dry.lines.at(-2)!, /^counts: copy-down=2 copy-up=1 identical=0 hub-wins=2 defer=0 excluded-bundled=3 excluded-dot\(local\)=1 excluded-dot\(hub\)=3$/);
+    assert.equal(dry.lines[0], `FIRST SYNC plan: hub pelle (${w.hubUrl}), hermes home ${w.macHome}`);
+    assert.ok(dry.lines.includes("  hub wins (this machine's version goes to conflicts/, as info): 2"));
+    assert.equal(dry.report!.skills.filter((x) => x.category === "copy-down").length, 2);
   });
 
   test("a plan that changed since the dry-run is refused", async () => {

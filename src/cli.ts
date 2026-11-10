@@ -26,8 +26,11 @@ import { CycleBusy, FirstSyncRequired, reportStatus, runCycle } from "./client/c
 import { HubClient, HubError, HubUnreachableError } from "./client/hub.js";
 import { ApplyError, applyCandidate, describeEntry } from "./client/conflictsCmd.js";
 import { conflictId, Ledger } from "./conflicts.js";
+import { loadBase } from "./client/base.js";
+import { acquireCycleLock } from "./client/cycle.js";
+import { listSnapshots, RestoreError, restoreSnapshot } from "./restore.js";
 
-const BOOL_FLAGS = new Set(["json", "force", "dry-run", "first-sync", "help", "service"]);
+const BOOL_FLAGS = new Set(["json", "force", "dry-run", "first-sync", "help", "service", "list", "list-identical"]);
 
 type Args = { cmd: string | undefined; flags: Record<string, string | true>; rest: string[] };
 
@@ -74,8 +77,8 @@ const USAGE = `usage: hsync <command> [flags]
   install-service [--name <unit/label>] [--force]   (writes the systemd unit / launchd plist; starts nothing)
   status [--json]
   conflicts [--json] | conflicts --ack <id|all> | conflicts --apply <id>
-  once [--dry-run] [--first-sync]
-  restore <file>   (milestone 7)
+  once [--dry-run [--json] [--list-identical]] [--first-sync]   (one cycle; first sync needs a reviewed dry-run)
+  restore --list [path] | restore <history-file> [--dry-run]
 
 global: --state-dir <dir> (default ~/.hermes-sync)  --hermes-home <dir>  --bundled-skills-dir <dir>`;
 
@@ -304,7 +307,17 @@ async function cmdOnce(a: Args): Promise<number> {
   const logger = fileLogger(s.logPath);
   const hub = new HubClient(s.hubUrl!, await readToken(s.tokenPath));
   try {
-    const r = await runCycle(s, { dryRun: a.flags["dry-run"] === true, firstSync: a.flags["first-sync"] === true, hub, logger, print: (l) => console.log(l) });
+    const json = a.flags.json === true;
+    const r = await runCycle(s, {
+      dryRun: a.flags["dry-run"] === true, firstSync: a.flags["first-sync"] === true, listIdentical: a.flags["list-identical"] === true,
+      hub, logger, print: json ? () => undefined : (l) => console.log(l),
+    });
+    if (json) {
+      console.log(JSON.stringify(r.dryRun ? r.report : {
+        changes: r.changes, counts: r.counts, conflicts: r.conflicts, info: r.info, skipped: r.skipped, baseSaved: r.baseSaved,
+      }, null, 2));
+      return r.firstSync && !r.dryRun && !r.baseSaved ? 1 : 0;
+    }
     if (!r.dryRun) {
       const c = Object.entries(r.counts).filter(([k]) => k !== "excluded-bundled").map(([k, v]) => `${k}=${v}`).join(" ");
       console.log(`${r.changes} changes${c ? ` (${c})` : ""}${r.skipped.length ? `, ${r.skipped.length} skipped (next cycle retries)` : ""}`);
@@ -381,12 +394,61 @@ async function cmdConflicts(a: Args): Promise<number> {
   return 0;
 }
 
+async function cmdRestore(a: Args): Promise<number> {
+  const s = await loadSettings(overrides(a.flags));
+  if (a.flags.list === true) {
+    const snaps = await listSnapshots(s.historyDir, a.rest[0]);
+    if (snaps.length === 0) console.log(`no snapshots${a.rest[0] ? ` for ${a.rest[0]}` : ""} in ${s.historyDir}`);
+    for (const x of snaps) console.log(`${new Date(x.ts * 1000).toISOString()}  ${String(x.size).padStart(7)} B  ${x.file}`);
+    return 0;
+  }
+  const file = a.rest[0];
+  if (!file) throw new UsageError("restore needs a history file (see: hsync restore --list [path])");
+  // On the client, don't race a sync cycle.
+  const release = s.role === "client" ? await acquireCycleLock(s.stateDir) : async () => undefined;
+  try {
+    console.log(await restoreSnapshot(s, file, fileLogger(s.logPath), { dryRun: a.flags["dry-run"] === true }));
+    if (a.flags["dry-run"] !== true) console.log("the next sync cycle propagates it to the other machine");
+    return 0;
+  } catch (e) {
+    if (e instanceof RestoreError) {
+      console.error(`hsync: ${e.message}`);
+      return 1;
+    }
+    throw e;
+  } finally {
+    await release();
+  }
+}
+
 async function cmdStatus(a: Args): Promise<number> {
   const s = await loadSettings(overrides(a.flags));
   if (s.role === "client") {
     const st = await reportStatus(s, null, {});
-    if (a.flags.json === true) console.log(JSON.stringify(st, null, 2));
-    else console.log(`${st.host}: conflicts=${st.conflicts} overLimit=${st.overLimit} lastSync=${st.lastSync ?? "never"} lastError=${st.lastError ?? "none"}`);
+    if (a.flags.json === true) {
+      console.log(JSON.stringify(st, null, 2)); // stable fields; see SPEC §13.3
+      return 0;
+    }
+    const pid = Number(await readFile(path.join(s.stateDir, "client.pid"), "utf8").catch(() => "0"));
+    let daemon = "not running";
+    if (pid > 0) {
+      try {
+        process.kill(pid, 0);
+        daemon = `running (pid ${pid})`;
+      } catch {
+        daemon = "not running (stale pid file)";
+      }
+    }
+    const base = await loadBase(s.baseDir);
+    const ledger = await Ledger.load(s.stateDir, s.conflictsDir);
+    console.log(`client ${st.host} -> ${s.hubUrl}`);
+    console.log(`  daemon:       ${daemon}`);
+    console.log(`  hub:          ${st.hubReachable === false ? "UNREACHABLE" : st.hubReachable ? "reachable" : "unknown"}`);
+    console.log(`  last sync:    ${st.lastSync ?? "never"}${st.lastCycleAt ? `  (last cycle ${st.lastCycleAt})` : ""}`);
+    console.log(`  last error:   ${st.lastError ?? "none"}`);
+    console.log(`  base:         ${base ? `${Object.keys(base.skills).length} skill files in ${base.scopeDirs.length} synced skill dirs` : "none (first sync not done)"}`);
+    console.log(`  conflicts:    ${st.conflicts} open, overLimit: ${st.overLimit} open, ${ledger.counts().info} info${st.conflicts || st.overLimit ? "  -> hsync conflicts" : ""}`);
+    for (const e of ledger.list().filter((x) => ledger.isOpen(x))) console.log(`    ${describeEntry(ledger, e)}`);
     return 0;
   }
   const u = await new HubState(s).union();
@@ -426,8 +488,7 @@ export async function main(argv: string[]): Promise<number> {
       case "install-service":
         return await cmdInstallService(a);
       case "restore":
-        console.error(`hsync ${a.cmd}: not implemented yet (later milestone)`);
-        return 2;
+        return await cmdRestore(a);
       case undefined:
       case "help":
         console.log(USAGE);

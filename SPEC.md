@@ -165,6 +165,16 @@ Memory files are entries separated by a line containing only `§`. Entry order i
 3. `hsync serve`, `hsync client`, `hsync once` (single cycle, exit 0/1), `hsync status`, `hsync conflicts`, `hsync restore <history-file>`, `hsync install-service`.
 4. `hsync conflicts [--json]` lists ledger entries (id, state, kind, path, file); `--ack <id|all>` acknowledges; `--apply <id>` applies a pruned over-limit memory candidate.
 5. `hsync once --dry-run` prints what each cycle would pull, push, delete and conflict on, without writing anything. `hsync once --first-sync` performs the first sync (section 6.5).
+   - The dry-run output is grouped by category, with counts, both versions' short hashes per file, and, for conflicts, which side is newer. Memory gets one line per file with its char budget.
+   - It ends with a `counts:` line (including excluded-bundled and excluded-dot) and writes nothing to the Hermes home.
+   - `--json` prints the same plan as structured data. `--list-identical` also lists identical files.
+6. `hsync restore <history-file>` writes a history snapshot over the current file on the machine where it is run, as a local edit:
+   - the current version is snapshotted first;
+   - memory is written under Hermes's lock;
+   - on the client it takes the cycle lock;
+   - the next cycle propagates it like any other edit.
+
+   Only snapshots inside `history/` whose original path is in the allowlist can be restored. `hsync restore --list [path]` lists snapshots, newest first. `--dry-run` writes nothing.
 
 ## 11. Milestones (each ends in a runnable check)
 
