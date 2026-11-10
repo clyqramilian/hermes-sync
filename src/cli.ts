@@ -1,0 +1,267 @@
+#!/usr/bin/env node
+// hsync command line (SPEC §10). Global flags apply to every command:
+//   --state-dir <dir>          default ~/.hermes-sync
+//   --hermes-home <dir>        overrides config.json hermesHome (every read, write and lock follows it)
+//   --bundled-skills-dir <dir> overrides <hermesHome>/hermes-agent/skills
+import { spawnSync } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import { existsSync, statSync } from "node:fs";
+import { readFile, stat, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { createInterface } from "node:readline/promises";
+import {
+  ConfigError, configPath, defaultStateDir, loadSettings, SCHEMA_VERSION, writeConfig, type ConfigFile, type Overrides,
+} from "./config.js";
+import { fileLogger } from "./log.js";
+import { BindError, resolveBindAddress } from "./hub/net.js";
+import { cleanHistory, createHubServer } from "./hub/server.js";
+import { HubState } from "./hub/state.js";
+import { CachedWhois, TailscaleCliWhois } from "./hub/whois.js";
+
+const BOOL_FLAGS = new Set(["json", "force", "dry-run", "first-sync", "help"]);
+
+type Args = { cmd: string | undefined; flags: Record<string, string | true>; rest: string[] };
+
+export function parseArgs(argv: string[]): Args {
+  const flags: Record<string, string | true> = {};
+  const rest: string[] = [];
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i]!;
+    if (!a.startsWith("--")) {
+      rest.push(a);
+      continue;
+    }
+    const eq = a.indexOf("=");
+    const k = a.slice(2, eq < 0 ? undefined : eq);
+    if (eq >= 0) flags[k] = a.slice(eq + 1);
+    else if (BOOL_FLAGS.has(k)) flags[k] = true;
+    else {
+      const v = argv[i + 1];
+      if (v === undefined || v.startsWith("--")) throw new UsageError(`--${k} needs a value`);
+      flags[k] = v;
+      i++;
+    }
+  }
+  return { cmd: rest.shift(), flags, rest };
+}
+
+class UsageError extends Error {}
+
+function str(flags: Args["flags"], k: string): string | undefined {
+  const v = flags[k];
+  return typeof v === "string" ? v : undefined;
+}
+
+function overrides(flags: Args["flags"]): Overrides {
+  return { stateDir: str(flags, "state-dir"), hermesHome: str(flags, "hermes-home"), bundledSkillsDir: str(flags, "bundled-skills-dir") };
+}
+
+const USAGE = `usage: hsync <command> [flags]
+
+  init --role hub [--allowed-login <tailnet login>] [--allowed-nodes a,b] [--bind <tailscale ip>] [--port n]
+  init --role client --hub <url>          (reads the hub's token from stdin)
+  serve [--bind <ip>] [--port n] [--tailscale-bin <path>]
+  status [--json]
+  client | once [--dry-run] [--first-sync] | conflicts | restore <file> | install-service   (later milestones)
+
+global: --state-dir <dir> (default ~/.hermes-sync)  --hermes-home <dir>  --bundled-skills-dir <dir>`;
+
+async function readStdin(): Promise<string> {
+  const chunks: Buffer[] = [];
+  for await (const c of process.stdin) chunks.push(c as Buffer);
+  return Buffer.concat(chunks).toString("utf8");
+}
+
+async function cmdInit(a: Args): Promise<number> {
+  const role = str(a.flags, "role");
+  if (role !== "hub" && role !== "client") throw new UsageError("init needs --role hub|client");
+  const stateDir = path.resolve(str(a.flags, "state-dir") ?? defaultStateDir());
+  if (existsSync(configPath(stateDir)) && a.flags.force !== true) {
+    console.error(`${configPath(stateDir)} already exists; pass --force to replace it`);
+    return 1;
+  }
+  const hermesHome = path.resolve(str(a.flags, "hermes-home") ?? path.join(os.homedir(), ".hermes"));
+  const cfg: ConfigFile = { schemaVersion: SCHEMA_VERSION, role, hermesHome };
+  const port = str(a.flags, "port");
+  if (port) cfg.port = Number(port);
+  if (str(a.flags, "python")) cfg.python = str(a.flags, "python");
+  if (str(a.flags, "bundled-skills-dir")) cfg.bundledSkillsDir = path.resolve(str(a.flags, "bundled-skills-dir")!);
+  let token: string;
+
+  if (role === "hub") {
+    let login = str(a.flags, "allowed-login");
+    if (!login) {
+      if (!process.stdin.isTTY) throw new UsageError("init --role hub needs --allowed-login when stdin is not a terminal");
+      const rl = createInterface({ input: process.stdin, output: process.stdout });
+      login = (await rl.question("Tailnet login allowed to connect (UserProfile.LoginName, e.g. you@gmail.com): ")).trim();
+      rl.close();
+    }
+    if (!login) throw new UsageError("an allowed tailnet login is required");
+    cfg.allowedTailnetLogin = login;
+    const nodes = str(a.flags, "allowed-nodes");
+    if (nodes) cfg.allowedNodes = nodes.split(",").map((n) => n.trim()).filter(Boolean);
+    if (str(a.flags, "bind")) cfg.bind = str(a.flags, "bind");
+    if (str(a.flags, "tailscale-bin")) cfg.tailscaleBin = str(a.flags, "tailscale-bin");
+    token = randomBytes(32).toString("base64url");
+  } else {
+    const hub = str(a.flags, "hub");
+    if (!hub) throw new UsageError("init --role client needs --hub <url>");
+    try {
+      new URL(hub);
+    } catch {
+      throw new UsageError(`--hub ${hub} is not a URL`);
+    }
+    cfg.hubUrl = hub.replace(/\/+$/, "");
+    if (process.stdin.isTTY) console.error("paste the hub's token, then press Ctrl-D:");
+    token = (await readStdin()).trim();
+    if (!/^[A-Za-z0-9_-]{32,}$/.test(token)) throw new UsageError("token on stdin is missing or malformed");
+  }
+
+  await writeConfig(stateDir, cfg);
+  await writeFile(path.join(stateDir, "token"), token + "\n", { mode: 0o600 });
+  console.log(`wrote ${configPath(stateDir)} and ${path.join(stateDir, "token")} (mode 0600)`);
+  if (role === "hub") {
+    console.log(`to set up the client, run on it:\n  ssh <this host> cat ${path.join(stateDir, "token")} | hsync init --role client --hub http://<tailscale name>:${cfg.port ?? 47821}`);
+  }
+  return 0;
+}
+
+async function readToken(tokenPath: string): Promise<string> {
+  const st = await stat(tokenPath).catch(() => null);
+  if (!st) throw new ConfigError(`no token at ${tokenPath}; run "hsync init" first`);
+  if (st.mode & 0o077) throw new ConfigError(`${tokenPath} is readable by others (mode ${(st.mode & 0o777).toString(8)}); chmod 600 it`);
+  const t = (await readFile(tokenPath, "utf8")).trim();
+  if (!t) throw new ConfigError(`${tokenPath} is empty`);
+  return t;
+}
+
+function checkPython(python: string): void {
+  const r = spawnSync(python, ["-I", "-c", "import fcntl, sys; assert sys.version_info >= (3, 9)"], { stdio: "ignore" });
+  if (r.error || r.status !== 0) {
+    throw new ConfigError(`hsync needs python3 (3.9+) for memory file locking; "${python}" is missing or too old. Install it or set "python" in config.json.`);
+  }
+}
+
+function checkHermesHome(home: string): void {
+  let ok = false;
+  try {
+    ok = statSync(home).isDirectory() && (existsSync(path.join(home, "memories")) || existsSync(path.join(home, "skills")));
+  } catch {
+    ok = false;
+  }
+  if (!ok) throw new ConfigError(`${home} does not look like a Hermes home (no memories/ or skills/); check --hermes-home`);
+}
+
+async function cmdServe(a: Args): Promise<number> {
+  const s = await loadSettings(overrides(a.flags));
+  if (s.role !== "hub") throw new ConfigError(`this state dir is configured as ${s.role}; "serve" runs on the hub`);
+  if (!s.allowedTailnetLogin) throw new ConfigError(`config.json has no allowedTailnetLogin; re-run "hsync init --role hub"`);
+  const tailscaleBin = str(a.flags, "tailscale-bin") ?? s.tailscaleBin ?? "tailscale";
+  const port = Number(str(a.flags, "port") ?? s.port);
+  checkHermesHome(s.hermesHome);
+  checkPython(s.python ?? "python3");
+  const token = await readToken(s.tokenPath);
+  const bind = resolveBindAddress(str(a.flags, "bind") ?? s.bind);
+  const logger = fileLogger(s.logPath, { echo: true });
+  const state = new HubState(s);
+  const removed = await cleanHistory(s.historyDir);
+  if (removed) await logger.info("history-cleanup", { removed });
+
+  const server = createHubServer({ settings: s, token, whois: new CachedWhois(new TailscaleCliWhois(tailscaleBin)), logger });
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(port, bind, () => resolve());
+  });
+  const addr = server.address();
+  const actualPort = typeof addr === "object" && addr ? addr.port : port;
+  await logger.info("serve", { bind, port: actualPort, hermesHome: s.hermesHome, stateDir: s.stateDir, tailscale: tailscaleBin });
+  console.log(`hsync hub listening on http://${bind.includes(":") ? `[${bind}]` : bind}:${actualPort}`);
+
+  const tick = async () => {
+    await state.heartbeat();
+    await state.pruneTombstones();
+    await state.refreshNeedsAttention();
+  };
+  await tick();
+  const timer = setInterval(() => void tick(), 60_000);
+  const stop = () => {
+    clearInterval(timer);
+    server.close(() => process.exit(0));
+    setTimeout(() => process.exit(0), 3000).unref();
+  };
+  process.on("SIGINT", stop);
+  process.on("SIGTERM", stop);
+  return new Promise<number>(() => undefined); // runs until signalled
+}
+
+async function cmdStatus(a: Args): Promise<number> {
+  const s = await loadSettings(overrides(a.flags));
+  if (s.role !== "hub") {
+    console.error("client status arrives with milestone 4");
+    return 1;
+  }
+  const u = await new HubState(s).union();
+  if (a.flags.json === true) {
+    console.log(JSON.stringify(u, null, 2));
+    return 0;
+  }
+  console.log(`conflicts: ${u.conflicts}  overLimit: ${u.overLimit}  lastSync: ${u.lastSync ?? "never"}  lastError: ${u.lastError ?? "none"}`);
+  for (const h of Object.values(u.hosts)) {
+    console.log(`  ${h.role.padEnd(6)} ${h.host}: conflicts=${h.conflicts} overLimit=${h.overLimit} lastSync=${h.lastSync ?? "-"} lastError=${h.lastError ?? "-"} seen=${h.seenAt ?? "-"}`);
+  }
+  return 0;
+}
+
+export async function main(argv: string[]): Promise<number> {
+  let a: Args;
+  try {
+    a = parseArgs(argv);
+  } catch (e) {
+    console.error((e as Error).message + "\n" + USAGE);
+    return 2;
+  }
+  try {
+    switch (a.cmd) {
+      case "init":
+        return await cmdInit(a);
+      case "serve":
+        return await cmdServe(a);
+      case "status":
+        return await cmdStatus(a);
+      case "client":
+      case "once":
+      case "conflicts":
+      case "restore":
+      case "install-service":
+        console.error(`hsync ${a.cmd}: not implemented yet (later milestone)`);
+        return 2;
+      case undefined:
+      case "help":
+        console.log(USAGE);
+        return a.cmd ? 0 : 2;
+      default:
+        console.error(`unknown command "${a.cmd}"\n${USAGE}`);
+        return 2;
+    }
+  } catch (e) {
+    if (e instanceof UsageError) {
+      console.error(e.message + "\n" + USAGE);
+      return 2;
+    }
+    if (e instanceof ConfigError || e instanceof BindError) {
+      console.error(`hsync: ${e.message}`);
+      return 1;
+    }
+    if ((e as NodeJS.ErrnoException).code === "EADDRINUSE" || (e as NodeJS.ErrnoException).code === "EADDRNOTAVAIL") {
+      console.error(`hsync: cannot listen: ${(e as Error).message}`);
+      return 1;
+    }
+    throw e;
+  }
+}
+
+const invoked = process.argv[1] ? path.resolve(process.argv[1]) : "";
+if (invoked && (invoked.endsWith(path.join("dist", "src", "cli.js")) || path.basename(invoked) === "hsync")) {
+  main(process.argv.slice(2)).then((code) => process.exit(code));
+}
