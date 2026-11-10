@@ -33,6 +33,8 @@ export type CycleOptions = {
   print?: (line: string) => void;
   now?: () => number;
   busyWindowMs?: number;
+  /** Daemon mode: do not log "0 changes" for every quiet cycle (status.json lastCycleAt records it). */
+  quietNoop?: boolean;
   /** Memory lock timeouts (default 5 s each). */
   lock?: Omit<LockOptions, "python">;
 };
@@ -152,7 +154,7 @@ export async function runCycle(s: Settings, o: CycleOptions = {}): Promise<Cycle
     });
 
     const lockOpts: LockOptions = { ...o.lock, python: s.python };
-    const memPlans = await planMemory(s, hub, manifest, lockOpts);
+    const memPlans = await planMemory(s, hub, manifest, lockOpts, { now: now(), busyWindowMs: o.busyWindowMs ?? 2000 });
     // The first sync, and any memory first sync that would set local entries aside, only runs as
     // the reviewed plan of a dry-run (SPEC §6.5).
     const gated = firstSync || memPlans.some(memoryNeedsFirstSyncGate);
@@ -400,12 +402,16 @@ export async function runCycle(s: Settings, o: CycleOptions = {}): Promise<Cycle
     await ledger.save();
     for (const c of result.conflicts) await log.warn("conflict-file", { file: c });
     for (const c of result.info) await log.info("first-sync-parked", { file: c });
-    await log.info(result.changes === 0 ? "0 changes" : "cycle", {
-      changes: result.changes, skipped: result.skipped.length || undefined, conflicts: result.conflicts.length || undefined,
-    });
+    if (!(o.quietNoop && result.changes === 0 && result.skipped.length === 0 && result.conflicts.length === 0)) {
+      await log.info(result.changes === 0 ? "0 changes" : "cycle", {
+        changes: result.changes, skipped: result.skipped.length || undefined, conflicts: result.conflicts.length || undefined,
+      });
+    }
     await reportStatus(s, hub, {
       lastSync: firstSync && !result.baseSaved ? null : new Date(now()).toISOString(),
       lastError: firstSync && !result.baseSaved ? `first sync incomplete: ${result.skipped.length} skipped` : null,
+      lastCycleAt: new Date(now()).toISOString(),
+      hubReachable: true,
     });
     return result;
   } finally {

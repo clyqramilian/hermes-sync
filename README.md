@@ -13,7 +13,8 @@ Syncs Hermes memory (`memories/MEMORY.md`, `memories/USER.md`) and skills betwee
 | 3 Hub API, token auth, Tailscale whois | done, verified on pelle |
 | 4 Client skills sync (`hsync once`, `--dry-run`, `--first-sync`) | done, verified against the scratch hub |
 | 5 Memory merge, conflict ledger (`hsync conflicts --ack/--apply`) | done, verified against the scratch hub |
-| 6–7 Watcher/backoff/services, restore | not started |
+| 6 Client daemon (watcher, backoff, wake), hub bind retry, service units | done; outage test against the scratch hub pending |
+| 7 Restore | not started |
 
 ## Requirements
 
@@ -74,6 +75,33 @@ node dist/src/cli.js conflicts --apply <id>
 ```
 
 Only open `conflict` and `over-limit` items count toward `NEEDS_ATTENTION`. First-sync hub-wins items are recorded as info and never alert.
+
+## Running as services
+
+`hsync install-service` writes the unit for this machine's role, prints the commands to enable it, and **starts nothing**:
+- pelle, hub: a systemd user unit, `~/.config/systemd/user/hsync-hub.service` (linger is on);
+- Mac, client: a LaunchAgent, `~/Library/LaunchAgents/local.hsync.client.plist`.
+
+Both units:
+- restart on failure (systemd `Restart=on-failure`; launchd `KeepAlive.SuccessfulExit=false`);
+- run with `--service`, so hsync writes only to `~/.hermes-sync/sync.log`;
+- send stdout nowhere and stderr to `~/.hermes-sync/service.err`, which only ever catches a crash before logging starts. Nothing goes to journald.
+
+`--name` picks another unit name or label, e.g. for a scratch instance.
+
+**Waiting for Tailscale:** the hub unit has `After=tailscaled.service`, but a systemd user unit cannot order itself after a system unit. What actually covers boot is `hsync serve`: it retries binding every 5 s until the Tailscale address exists, logging one line when it starts waiting and one when it binds.
+
+**The client daemon (`hsync client`)** runs a cycle:
+- on startup;
+- on changes under `memories/` and `skills/` (5 s debounce);
+- every 60 s;
+- on wake from sleep, detected by timer drift.
+
+**When the hub is unreachable:** retries back off 5 s, 30 s, 5 min, with one log line per step and then nothing more. Every 60 s tick and every wake also sends a silent TCP probe, and a cycle runs as soon as the hub answers, so recovery takes at most about 60 s.
+
+**Files being written:** files modified less than 2 s ago, and memory files whose Hermes lock is held, are left for a follow-up cycle 3 s later.
+
+**Logging:** quiet cycles are not logged. `lastCycleAt` in `status --json` shows the daemon is alive.
 
 ## API (hub)
 

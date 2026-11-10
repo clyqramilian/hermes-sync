@@ -12,8 +12,20 @@ export const HUB_HEARTBEAT_STALE_MS = 5 * 60 * 1000;
 
 export type Tombstone = { sha256: string; deletedAt: string };
 
-/** Status a client reports via PUT /status and `hsync status --json` prints (SPEC §13.3: keep stable). */
-export type HostStatus = { host: string; conflicts: number; overLimit: number; lastSync: string | null; lastError: string | null };
+/**
+ * Status a client reports via PUT /status and `hsync status --json` prints (SPEC §13.3: keep stable).
+ * The first five fields are the stable contract; lastCycleAt and hubReachable were added in
+ * milestone 6 and are optional (older clients do not send them).
+ */
+export type HostStatus = {
+  host: string;
+  conflicts: number;
+  overLimit: number;
+  lastSync: string | null;
+  lastError: string | null;
+  lastCycleAt?: string | null;
+  hubReachable?: boolean;
+};
 export type StoredClient = HostStatus & { seenAt: string };
 export type UnionStatus = {
   conflicts: number;
@@ -47,7 +59,14 @@ export function validateStatus(body: unknown): HostStatus | string {
   }
   if (b.lastSync !== null && (typeof b.lastSync !== "string" || Number.isNaN(Date.parse(b.lastSync)))) return "lastSync must be an ISO date or null";
   if (b.lastError !== null && (typeof b.lastError !== "string" || b.lastError.length > 500)) return "lastError must be a string (max 500) or null";
-  return { host: b.host, conflicts: b.conflicts as number, overLimit: b.overLimit as number, lastSync: b.lastSync as string | null, lastError: b.lastError as string | null };
+  if (b.lastCycleAt !== undefined && b.lastCycleAt !== null && (typeof b.lastCycleAt !== "string" || Number.isNaN(Date.parse(b.lastCycleAt)))) {
+    return "lastCycleAt must be an ISO date or null";
+  }
+  if (b.hubReachable !== undefined && typeof b.hubReachable !== "boolean") return "hubReachable must be a boolean";
+  const st: HostStatus = { host: b.host, conflicts: b.conflicts as number, overLimit: b.overLimit as number, lastSync: b.lastSync as string | null, lastError: b.lastError as string | null };
+  if (b.lastCycleAt !== undefined) st.lastCycleAt = b.lastCycleAt as string | null;
+  if (b.hubReachable !== undefined) st.hubReachable = b.hubReachable as boolean;
+  return st;
 }
 
 export class HubState {
@@ -120,6 +139,8 @@ export class HubState {
       hosts[c.host] = {
         host: c.host, conflicts: c.conflicts, overLimit: c.overLimit, lastSync: c.lastSync,
         lastError: stale ? "stale" : c.lastError, role: "client", seenAt: c.seenAt,
+        ...(c.lastCycleAt !== undefined ? { lastCycleAt: c.lastCycleAt } : {}),
+        ...(c.hubReachable !== undefined ? { hubReachable: c.hubReachable } : {}),
       };
     }
     const list = Object.values(hosts);

@@ -6,7 +6,7 @@
 //          network call. The base advances only when both sides hold the merged bytes, so an
 //          interrupted cycle re-merges next time instead of losing entries.
 // Over limit: nothing is written; the exact merged text goes to conflicts/memories/<file>-<ts>.md.
-import { mkdir, readFile } from "node:fs/promises";
+import { mkdir, readFile, stat } from "node:fs/promises";
 import path from "node:path";
 import type { Settings } from "../config.js";
 import type { Ledger } from "../conflicts.js";
@@ -84,10 +84,12 @@ async function readRemote(hub: HubClient, m: Manifest, f: MemoryFile): Promise<S
   }
 }
 
-export async function planMemory(s: Settings, hub: HubClient, m: Manifest, lock: LockOptions = {}): Promise<MemoryPlan[]> {
+export type GuardOptions = { now: number; busyWindowMs: number };
+
+export async function planMemory(s: Settings, hub: HubClient, m: Manifest, lock: LockOptions = {}, guard?: GuardOptions): Promise<MemoryPlan[]> {
   const localLimits = await readMemoryLimits(s.hermesHome);
   const plans: MemoryPlan[] = [];
-  for (const file of MEMORY_FILES) plans.push(await planOne(s, hub, m, file, localLimits, lock));
+  for (const file of MEMORY_FILES) plans.push(await planOne(s, hub, m, file, localLimits, lock, guard));
   return plans;
 }
 
@@ -95,7 +97,15 @@ function limitFor(f: MemoryFile, a: Limits, b: Limits): number {
   return f === "memories/USER.md" ? Math.min(a.user, b.user) : Math.min(a.memory, b.memory);
 }
 
-async function planOne(s: Settings, hub: HubClient, m: Manifest, file: MemoryFile, localLimits: Limits, lock: LockOptions): Promise<MemoryPlan> {
+async function planOne(
+  s: Settings, hub: HubClient, m: Manifest, file: MemoryFile, localLimits: Limits, lock: LockOptions, guard?: GuardOptions,
+): Promise<MemoryPlan> {
+  // SPEC §6.4 applies to memory too: a file modified < 2 s ago may still be mid-write by something
+  // that does not take Hermes's lock (an editor, a shell append). Leave it for the next cycle.
+  if (guard && guard.busyWindowMs > 0) {
+    const st = await stat(path.join(s.hermesHome, ...file.split("/"))).catch(() => null);
+    if (st && guard.now - st.mtimeMs < guard.busyWindowMs) return { file, kind: "skip", why: "busy (modified < 2 s ago)" };
+  }
   const local = await readLocal(s, file, lock);
   if (typeof local === "string") return { file, kind: "skip", why: local };
   const remote = await readRemote(hub, m, file);

@@ -6,15 +6,19 @@
 import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { existsSync, statSync } from "node:fs";
-import { readFile, stat, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { createInterface } from "node:readline/promises";
+import { fileURLToPath } from "node:url";
 import {
   ConfigError, configPath, defaultStateDir, loadSettings, SCHEMA_VERSION, writeConfig, type ConfigFile, type Overrides,
 } from "./config.js";
-import { fileLogger } from "./log.js";
-import { BindError, resolveBindAddress } from "./hub/net.js";
+import { fileLogger, type Logger } from "./log.js";
+import { BindError, listenWithRetry } from "./hub/net.js";
+import { ClientDaemon, tcpProbe } from "./client/daemon.js";
+import { watchHome } from "./client/watch.js";
+import { serviceFile, stableNodePath, type ServiceSpec } from "./service.js";
 import { cleanHistory, createHubServer } from "./hub/server.js";
 import { HubState } from "./hub/state.js";
 import { CachedWhois, TailscaleCliWhois } from "./hub/whois.js";
@@ -23,7 +27,7 @@ import { HubClient, HubError, HubUnreachableError } from "./client/hub.js";
 import { ApplyError, applyCandidate, describeEntry } from "./client/conflictsCmd.js";
 import { conflictId, Ledger } from "./conflicts.js";
 
-const BOOL_FLAGS = new Set(["json", "force", "dry-run", "first-sync", "help"]);
+const BOOL_FLAGS = new Set(["json", "force", "dry-run", "first-sync", "help", "service"]);
 
 type Args = { cmd: string | undefined; flags: Record<string, string | true>; rest: string[] };
 
@@ -65,11 +69,13 @@ const USAGE = `usage: hsync <command> [flags]
 
   init --role hub [--allowed-login <tailnet login>] [--allowed-nodes a,b] [--bind <tailscale ip>] [--port n]
   init --role client --hub <url>          (reads the hub's token from stdin)
-  serve [--bind <ip>] [--port n] [--tailscale-bin <path>]
+  serve [--bind <ip>] [--port n] [--tailscale-bin <path>] [--service]
+  client [--service]                       (the client daemon: cycles on start, file changes, every 60 s, wake)
+  install-service [--name <unit/label>] [--force]   (writes the systemd unit / launchd plist; starts nothing)
   status [--json]
   conflicts [--json] | conflicts --ack <id|all> | conflicts --apply <id>
   once [--dry-run] [--first-sync]
-  client | restore <file> | install-service   (later milestones)
+  restore <file>   (milestone 7)
 
 global: --state-dir <dir> (default ~/.hermes-sync)  --hermes-home <dir>  --bundled-skills-dir <dir>`;
 
@@ -159,30 +165,49 @@ function checkHermesHome(home: string): void {
   if (!ok) throw new ConfigError(`${home} does not look like a Hermes home (no memories/ or skills/); check --hermes-home`);
 }
 
+/** In --service mode nothing is echoed; a crash is logged to sync.log before exiting non-zero. */
+function serviceMode(a: Args, logger: Logger): boolean {
+  const service = a.flags.service === true;
+  if (service) {
+    const die = (kind: string) => (e: unknown) => {
+      void logger.warn(kind, { error: String((e as Error)?.stack ?? e).slice(0, 2000) }).finally(() => process.exit(1));
+    };
+    process.on("uncaughtException", die("crash"));
+    process.on("unhandledRejection", die("crash"));
+  }
+  return service;
+}
+
 async function cmdServe(a: Args): Promise<number> {
   const s = await loadSettings(overrides(a.flags));
   if (s.role !== "hub") throw new ConfigError(`this state dir is configured as ${s.role}; "serve" runs on the hub`);
   if (!s.allowedTailnetLogin) throw new ConfigError(`config.json has no allowedTailnetLogin; re-run "hsync init --role hub"`);
+  const logger = fileLogger(s.logPath, { echo: a.flags.service !== true });
+  serviceMode(a, logger);
   const tailscaleBin = str(a.flags, "tailscale-bin") ?? s.tailscaleBin ?? "tailscale";
   const port = Number(str(a.flags, "port") ?? s.port);
   checkHermesHome(s.hermesHome);
   checkPython(s.python ?? "python3");
   const token = await readToken(s.tokenPath);
-  const bind = resolveBindAddress(str(a.flags, "bind") ?? s.bind);
-  const logger = fileLogger(s.logPath, { echo: true });
   const state = new HubState(s);
   const removed = await cleanHistory(s.historyDir);
   if (removed) await logger.info("history-cleanup", { removed });
 
   const server = createHubServer({ settings: s, token, whois: new CachedWhois(new TailscaleCliWhois(tailscaleBin)), logger });
-  await new Promise<void>((resolve, reject) => {
-    server.once("error", reject);
-    server.listen(port, bind, () => resolve());
-  });
-  const addr = server.address();
-  const actualPort = typeof addr === "object" && addr ? addr.port : port;
+  let stopping = false;
+  let timer: NodeJS.Timeout | undefined;
+  const stop = () => {
+    stopping = true;
+    clearInterval(timer);
+    server.close(() => process.exit(0));
+    setTimeout(() => process.exit(0), 3000).unref();
+  };
+  process.on("SIGINT", stop);
+  process.on("SIGTERM", stop);
+  // Waits for the Tailscale address when started before tailscaled (boot, restarts).
+  const { bind, port: actualPort } = await listenWithRetry(server, str(a.flags, "bind") ?? s.bind, port, logger, { shouldStop: () => stopping });
   await logger.info("serve", { bind, port: actualPort, hermesHome: s.hermesHome, stateDir: s.stateDir, tailscale: tailscaleBin });
-  console.log(`hsync hub listening on http://${bind.includes(":") ? `[${bind}]` : bind}:${actualPort}`);
+  if (a.flags.service !== true) console.log(`hsync hub listening on http://${bind.includes(":") ? `[${bind}]` : bind}:${actualPort}`);
 
   const tick = async () => {
     await state.heartbeat();
@@ -190,15 +215,86 @@ async function cmdServe(a: Args): Promise<number> {
     await state.refreshNeedsAttention();
   };
   await tick();
-  const timer = setInterval(() => void tick(), 60_000);
-  const stop = () => {
-    clearInterval(timer);
-    server.close(() => process.exit(0));
-    setTimeout(() => process.exit(0), 3000).unref();
-  };
-  process.on("SIGINT", stop);
-  process.on("SIGTERM", stop);
+  timer = setInterval(() => void tick(), 60_000);
   return new Promise<number>(() => undefined); // runs until signalled
+}
+
+async function cmdClient(a: Args): Promise<number> {
+  const s = await loadSettings(overrides(a.flags));
+  if (s.role !== "client") throw new ConfigError(`this state dir is configured as ${s.role}; "client" runs on the client`);
+  const logger = fileLogger(s.logPath, { echo: a.flags.service !== true });
+  serviceMode(a, logger);
+  checkHermesHome(s.hermesHome);
+  checkPython(s.python ?? "python3");
+  const hub = new HubClient(s.hubUrl!, await readToken(s.tokenPath));
+  const releasePid = await acquireDaemonLock(s.stateDir);
+  const removed = await cleanHistory(s.historyDir);
+  if (removed) await logger.info("history-cleanup", { removed });
+
+  const daemon = new ClientDaemon({
+    cycle: () => runCycle(s, { hub, logger, quietNoop: true }),
+    probe: tcpProbe(s.hubUrl!),
+    report: async (patch) => {
+      await reportStatus(s, patch.hubReachable === false ? null : hub, patch);
+    },
+    log: logger,
+  });
+  await logger.info("client", { hub: s.hubUrl, hermesHome: s.hermesHome, stateDir: s.stateDir, pid: process.pid });
+  const unwatch = watchHome(s.hermesHome, () => daemon.fsEvent(), logger);
+  daemon.start();
+  const stop = async () => {
+    unwatch();
+    await daemon.stop();
+    await logger.info("client-stopped", {});
+    await releasePid();
+    process.exit(0);
+  };
+  process.on("SIGINT", () => void stop());
+  process.on("SIGTERM", () => void stop());
+  return new Promise<number>(() => undefined);
+}
+
+/** One `hsync client` per state dir. */
+async function acquireDaemonLock(stateDir: string): Promise<() => Promise<void>> {
+  const p = path.join(stateDir, "client.pid");
+  const other = Number(await readFile(p, "utf8").catch(() => "0"));
+  if (other > 0 && other !== process.pid) {
+    let alive = false;
+    try {
+      process.kill(other, 0);
+      alive = true;
+    } catch {
+      alive = false;
+    }
+    if (alive) throw new ConfigError(`another hsync client is running for ${stateDir} (pid ${other})`);
+  }
+  await writeFile(p, String(process.pid), { mode: 0o600 });
+  return async () => {
+    if (Number(await readFile(p, "utf8").catch(() => "0")) === process.pid) await rm(p, { force: true });
+  };
+}
+
+async function cmdInstallService(a: Args): Promise<number> {
+  const s = await loadSettings(overrides(a.flags));
+  const cli = fileURLToPath(import.meta.url);
+  const spec: ServiceSpec = {
+    role: s.role, node: stableNodePath(process.execPath), cli, stateDir: s.stateDir,
+    explicitStateDir: path.resolve(s.stateDir) !== path.resolve(defaultStateDir()),
+    home: os.homedir(), name: str(a.flags, "name"),
+  };
+  const f = serviceFile(spec);
+  if (existsSync(f.path) && a.flags.force !== true) {
+    console.error(`${f.path} already exists; pass --force to overwrite it`);
+    return 1;
+  }
+  await mkdir(path.dirname(f.path), { recursive: true });
+  await writeFile(f.path, f.content, { mode: 0o644 });
+  console.log(`wrote ${f.path}`);
+  console.log("nothing was started. To enable and start it:");
+  for (const c of f.commands) console.log(`  ${c}`);
+  console.log("to remove it later:");
+  for (const c of f.uninstall) console.log(`  ${c}`);
+  return 0;
 }
 
 async function cmdOnce(a: Args): Promise<number> {
@@ -326,8 +422,10 @@ export async function main(argv: string[]): Promise<number> {
       case "conflicts":
         return await cmdConflicts(a);
       case "client":
-      case "restore":
+        return await cmdClient(a);
       case "install-service":
+        return await cmdInstallService(a);
+      case "restore":
         console.error(`hsync ${a.cmd}: not implemented yet (later milestone)`);
         return 2;
       case undefined:
