@@ -312,8 +312,8 @@ describe("hub bind retry", () => {
 
 describe("service files", () => {
   const spec = (over: Partial<ServiceSpec> = {}): ServiceSpec => ({
-    role: "hub", node: "/usr/bin/node", cli: "/home/milian/hermes-sync/dist/src/cli.js",
-    stateDir: "/home/milian/.hermes-sync", explicitStateDir: false, home: "/home/milian", ...over,
+    role: "hub", node: "/usr/bin/node", cli: "/home/user/hermes-sync/dist/src/cli.js",
+    stateDir: "/home/user/.hermes-sync", explicitStateDir: false, home: "/home/user", ...over,
   });
 
   test("systemd hub unit: after tailscaled, restart on failure, logs to files not journald", () => {
@@ -353,7 +353,7 @@ describe("service files", () => {
 
   test("paths and printed commands; nothing is started", () => {
     const linux = serviceFile(spec(), "linux", 1000);
-    assert.equal(linux.path, "/home/milian/.config/systemd/user/hsync-hub.service");
+    assert.equal(linux.path, "/home/user/.config/systemd/user/hsync-hub.service");
     assert.deepEqual(linux.commands.slice(0, 2), ["systemctl --user daemon-reload", "systemctl --user enable --now hsync-hub.service"]);
     const mac = serviceFile(spec({ role: "client", home: "/Users/m", stateDir: "/Users/m/.hermes-sync" }), "darwin", 501);
     assert.equal(mac.path, "/Users/m/Library/LaunchAgents/local.hsync.client.plist");

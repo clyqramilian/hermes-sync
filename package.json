@@ -2,6 +2,7 @@
   "name": "hermes-sync",
   "version": "0.1.0",
   "private": true,
+  "license": "MIT",
   "description": "Memory and skills sync between two Hermes installs over Tailscale",
   "type": "module",
   "bin": { "hsync": "dist/src/cli.js" },

@@ -1,6 +1,6 @@
 # hermes-sync (`hsync`)
 
-Syncs Hermes memory (`memories/MEMORY.md`, `memories/USER.md`) and skills between pelle (always-on hub) and the MacBook (client) over Tailscale. Internal tool: no cloud, no accounts, no telemetry.
+Syncs Hermes memory (`memories/MEMORY.md`, `memories/USER.md`) and skills between hubhost (always-on hub) and the MacBook (client) over Tailscale. No cloud, no accounts, no telemetry.
 
 - [SPEC.md](SPEC.md): the spec.
 - [docs/DISCOVERY.md](docs/DISCOVERY.md): the investigation behind it.
@@ -14,10 +14,10 @@ Syncs Hermes memory (`memories/MEMORY.md`, `memories/USER.md`) and skills betwee
 |---|---|
 | 1 Discovery | done (`docs/DISCOVERY.md`) |
 | 2 Allowlist, path safety, memory format, bundled classifier, lock helper | done |
-| 3 Hub API, token auth, Tailscale whois | done, verified on pelle |
+| 3 Hub API, token auth, Tailscale whois | done, verified on hubhost |
 | 4 Client skills sync | done, verified against the scratch hub |
 | 5 Memory merge, conflict ledger | done, verified against the scratch hub |
-| 6 Client daemon, backoff, wake, hub bind retry, service units | done, outage test and systemd restart verified on pelle |
+| 6 Client daemon, backoff, wake, hub bind retry, service units | done, outage test and systemd restart verified on hubhost |
 | 7 Dry-run report, status, restore, full §6 decision table, deploy docs | done, against the scratch hub; **live rollout not done** (see DEPLOY.md) |
 
 ## What it syncs
@@ -31,7 +31,7 @@ Syncs Hermes memory (`memories/MEMORY.md`, `memories/USER.md`) and skills betwee
 ## Threat model
 
 **What is worth protecting:**
-- **Memory and skills content.** It is personal: `USER.md`, `personal/milian-context`.
+- **Memory and skills content.** It is personal: `USER.md`, `personal/example-context`.
 - **Hermes's own secrets** (`.env`, `auth.json`, `mcp-tokens/`). These must never leave a machine.
 - **The hsync bearer token.**
 - **Integrity of both Hermes homes:** no lost entries, no clobbered skills.
@@ -40,7 +40,7 @@ Syncs Hermes memory (`memories/MEMORY.md`, `memories/USER.md`) and skills betwee
 |---|---|
 | Something on the LAN or the internet reaches the hub | The hub binds only to its Tailscale address (wildcards are refused). Every request is also checked against the Tailscale address ranges (100.64.0.0/10, fd7a:115c:a1e0::/48) before anything else, so a packet routed to the 100.x address from the LAN still gets 403. |
 | Another device on the tailnet (the tailnet has ~7 peers, some shared) | Every request needs the bearer token **and** a `tailscale whois` identity matching `allowedTailnetLogin`, plus `allowedNodes` if set. Any `whois` failure means 403 (fail closed). Recommended: set `allowedNodes` to the two machines. |
-| A stolen token | The token alone is useless off the tailnet. On the tailnet it still needs the allowed login and nodes. To rotate it: `hsync init --role hub --force` on pelle, then re-run `init --role client`. |
+| A stolen token | The token alone is useless off the tailnet. On the tailnet it still needs the allowed login and nodes. To rotate it: `hsync init --role hub --force` on hubhost, then re-run `init --role client`. |
 | Reading Hermes secrets through the API, or path traversal | A strict allowlist (not a denylist). Paths are never normalized: `..`, absolute paths, backslashes and control characters are rejected outright. Every path component is checked so that no symlink is followed. Files over 1 MB are refused. Unit tests cover `../../.env`, `auth.json`, `skills/.hub/…` and symlinked dirs. |
 | Eavesdropping | Traffic is plain HTTP inside Tailscale's WireGuard tunnel (encrypted and authenticated end to end). There is no extra TLS layer. |
 | Data loss from a bug, a race or a bad merge | Each of these is covered separately: <ul><li>A history snapshot before every overwrite and delete (kept 30 days).</li><li>Every write re-checks the hash it planned against (`If-Match` on the hub, a hash re-check locally).</li><li>Memory: the base advances only when both sides hold the merged bytes, and nothing is ever truncated (over the limit, nothing is written).</li><li>The first sync runs only as a reviewed dry-run plan.</li><li>Conflict losers are parked in `conflicts/`, never deleted.</li><li>`hsync restore` puts any snapshot back.</li></ul> |
@@ -48,7 +48,7 @@ Syncs Hermes memory (`memories/MEMORY.md`, `memories/USER.md`) and skills betwee
 | Leaking content through logs or status | `sync.log` and `status --json` hold paths, hashes, counts and char budgets, never file or entry text. Tests assert this for near-duplicate lines. |
 
 **Out of scope:**
-- **A compromised Mac or pelle user account.** It can already read `~/.hermes`. Through hsync it could also push a malicious skill or memory entry (prompt injection) to the other machine. Hermes scans memory entries when it loads them; hsync does not inspect content. The sync log, history and `restore` are the recovery path.
+- **A compromised Mac or hubhost user account.** It can already read `~/.hermes`. Through hsync it could also push a malicious skill or memory entry (prompt injection) to the other machine. Hermes scans memory entries when it loads them; hsync does not inspect content. The sync log, history and `restore` are the recovery path.
 - **A tailnet admin adding devices under the same login.** Mitigation: `allowedNodes`.
 - **GitHub.** The repo hosts source only; no sync traffic goes through it.
 
@@ -57,7 +57,7 @@ Syncs Hermes memory (`memories/MEMORY.md`, `memories/USER.md`) and skills betwee
 The procedure for the real first sync, with snapshots and rollback, is in [docs/DEPLOY.md](docs/DEPLOY.md). Follow it for the live machines. The steps below are the building blocks.
 
 **Requirements:**
-- Node 20+ (pelle runs 20; tested on 20.20 and 26).
+- Node 20+ (hubhost runs 20; tested on 20.20 and 26).
 - python3 3.9+ with the stdlib `fcntl` module; it locks memory files the way Hermes does.
 - The `tailscale` CLI on the hub. On macOS it lives at `/Applications/Tailscale.app/Contents/MacOS/Tailscale`.
 
@@ -69,11 +69,11 @@ cd ~/hermes-sync && npm ci && npm run build && npm test
 alias hsync="node ~/hermes-sync/dist/src/cli.js"
 ```
 
-### pelle (hub)
+### hubhost (hub)
 
 ```sh
 LOGIN=$(tailscale status --json | python3 -c 'import json,sys;d=json.load(sys.stdin);print(d["User"][str(d["Self"]["UserID"])]["LoginName"])')
-hsync init --role hub --allowed-login "$LOGIN" --allowed-nodes pelle,<mac node name>
+hsync init --role hub --allowed-login "$LOGIN" --allowed-nodes hubhost,<mac node name>
 hsync install-service                     # writes ~/.config/systemd/user/hsync-hub.service, starts nothing
 systemctl --user daemon-reload && systemctl --user enable --now hsync-hub.service
 hsync status --json
@@ -82,7 +82,7 @@ hsync status --json
 ### Mac (client)
 
 ```sh
-ssh pelle cat .hermes-sync/token | hsync init --role client --hub http://<pelle tailscale ip>:47821
+ssh hubhost cat .hermes-sync/token | hsync init --role client --hub http://<hub tailscale ip>:47821
 hsync once --dry-run                      # review; first sync only runs as this reviewed plan
 hsync once --first-sync
 hsync install-service                     # writes ~/Library/LaunchAgents/local.hsync.client.plist, starts nothing
@@ -133,7 +133,7 @@ hsync restore <history-file> [--dry-run]  # put one back on this machine; the ne
 
 ## Services and logging
 
-- `install-service` writes a systemd user unit (pelle) or a LaunchAgent (Mac) and prints the commands to start it. It never starts anything itself. `--name` picks another unit name or label.
+- `install-service` writes a systemd user unit (hubhost) or a LaunchAgent (Mac) and prints the commands to start it. It never starts anything itself. `--name` picks another unit name or label.
 - Both restart on failure.
 - Both run with `--service`, so hsync writes only to `~/.hermes-sync/sync.log` (rotated at 5 MB, 3 kept). stdout is discarded. stderr goes to `~/.hermes-sync/service.err`, which only catches a crash before logging starts. Nothing goes to journald.
 - The hub unit's `After=tailscaled.service` has no effect in a user unit, which cannot order itself after a system unit. The bind retry is what covers boot.

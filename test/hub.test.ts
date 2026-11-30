@@ -427,7 +427,7 @@ describe("network policy", () => {
 
   test("whois JSON parsing and identity policy", () => {
     const sample = JSON.stringify({
-      Node: { Name: "macbook.tail1234.ts.net.", ComputedName: "macbook", Hostinfo: { Hostname: "Milians-MacBook" } },
+      Node: { Name: "macbook.tail1234.ts.net.", ComputedName: "macbook", Hostinfo: { Hostname: "my-macbook" } },
       UserProfile: { ID: 1, LoginName: "Owner@Example.com", DisplayName: "O" },
     });
     const id = parseWhoisJson(sample)!;

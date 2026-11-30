@@ -2,16 +2,16 @@
 
 ## 1. Scope
 
-1. Sync Hermes memory and skills between pelle (Raspberry Pi 5, Debian 13 arm64, always on) and Milian's MacBook (laptop, often asleep). Both run Hermes with `$HERMES_HOME` = `~/.hermes`, default profile only.
+1. Sync Hermes memory and skills between hubhost (Linux arm64, always on) and the user's MacBook (laptop, often asleep). Both run Hermes with `$HERMES_HOME` = `~/.hermes`, default profile only.
 2. Internal tool. No accounts, no telemetry, no cloud, no updater. Reachable only over the tailnet.
 3. Not synced, ever: `state.db`, `sessions/`, `cron/`, `config.yaml`, `.env`, `auth.json`, `mcp-tokens/`, `logs/`, `profiles/`, any `*.lock`, any `*.bak.*`.
 
 ## 2. Platform
 
-1. TypeScript on Node 20 (pelle's system node is 20). Single package, no native deps. Runs under `node` on macOS (arm64) and Linux (arm64).
+1. TypeScript on Node 20 (hubhost's system node is 20). Single package, no native deps. Runs under `node` on macOS (arm64) and Linux (arm64).
 2. Repo name `hermes-sync`, binary `hsync`. Repo is private `clyqramilian/hermes-sync` (section 13).
-3. One binary, two modes: `hsync serve` (hub, runs on pelle) and `hsync client` (runs on the Mac). pelle is the hub because it is always on; the Mac pushes and pulls when it is awake.
-4. Packaging: systemd user unit on pelle (linger is already on), launchd LaunchAgent on the Mac. Provide both unit files and `hsync install-service`.
+3. One binary, two modes: `hsync serve` (hub, runs on hubhost) and `hsync client` (runs on the Mac). hubhost is the hub because it is always on; the Mac pushes and pulls when it is awake.
+4. Packaging: systemd user unit on hubhost (linger is already on), launchd LaunchAgent on the Mac. Provide both unit files and `hsync install-service`.
    - `install-service` writes the file and prints the enable/load commands; it never starts anything.
    - Both units restart on failure.
    - Both run with `--service`: hsync logs only to `sync.log`, stdout goes to null, and stderr goes to `service.err`. Nothing goes to journald.
@@ -122,7 +122,7 @@ Memory files are entries separated by a line containing only `§`. Entry order i
    - An existing file keeps its local mode, except that the user exec bit (with group and other exec where read is set) is flipped when the remote `exec` differs from base.
 3. New directories are created as needed; empty directories are removed after a delete.
 4. Never touch a file that is currently being written: if mtime is under 2 s old, defer it to the next cycle.
-5. First sync (empty base on the client). The mtime tiebreak is **not** used. Version skew on a new machine must never overwrite pelle's newer files.
+5. First sync (empty base on the client). The mtime tiebreak is **not** used. Version skew on a new machine must never overwrite hubhost's newer files.
    - Requires a prior `hsync once --dry-run` and then an explicit `hsync once --first-sync`. The client refuses to sync with an empty base otherwise.
    - Only on hub: copy down. Identical on both sides: adopt into the base.
    - Differing: hub wins. The Mac version is saved to `~/.hermes-sync/conflicts/` and reported.
@@ -156,7 +156,7 @@ Memory files are entries separated by a line containing only `§`. Entry order i
    - `first-sync` entries are info only. They are expected, are kept for review, and never alert, so a first sync does not trigger a DM.
    - `hsync conflicts --ack <id|all>` acknowledges entries. The files stay in `conflicts/`.
    - An over-limit entry resolves itself as soon as a merge of that file fits, or when it is applied or superseded by a newer candidate.
-2. Clients report to the hub through `PUT /status` after every cycle. The hub's own unresolved items are the files under its `conflicts/skills/` (conflicts) and `conflicts/memories/` (overLimit). The hub writes a heartbeat (`hub.json`) every 60 s; if it is older than 5 min, status reports the hub with `lastError: "hub not running"`. The hub keeps the latest status per host and writes `~/.hermes-sync/NEEDS_ATTENTION` while any client, or the hub itself, has unresolved items (and removes it when none remain). On the hub, `hsync status --json` returns the union plus one entry per host. A client not seen for more than 24 h is reported with `lastError: "stale"`. A Hermes cron job on pelle turns that into a Chat DM; do not build a messaging integration.
+2. Clients report to the hub through `PUT /status` after every cycle. The hub's own unresolved items are the files under its `conflicts/skills/` (conflicts) and `conflicts/memories/` (overLimit). The hub writes a heartbeat (`hub.json`) every 60 s; if it is older than 5 min, status reports the hub with `lastError: "hub not running"`. The hub keeps the latest status per host and writes `~/.hermes-sync/NEEDS_ATTENTION` while any client, or the hub itself, has unresolved items (and removes it when none remain). On the hub, `hsync status --json` returns the union plus one entry per host. A client not seen for more than 24 h is reported with `lastError: "stale"`. A Hermes cron job on hubhost turns that into a Chat DM; do not build a messaging integration.
 
 ## 10. CLI
 
@@ -178,11 +178,11 @@ Memory files are entries separated by a line containing only `§`. Entry order i
 
 ## 11. Milestones (each ends in a runnable check)
 
-1. Discovery report, no code: confirm the exact memory file format and separator by reading `~/.hermes/memories/*.md`, find how Hermes locks those files (check the `.lock` files and Hermes source under `~/.hermes/hermes-agent/` on pelle), and find where the user-memory limit is configured. Report findings before milestone 2.
+1. Discovery report, no code: confirm the exact memory file format and separator by reading `~/.hermes/memories/*.md`, find how Hermes locks those files (check the `.lock` files and Hermes source under `~/.hermes/hermes-agent/` on hubhost), and find where the user-memory limit is configured. Report findings before milestone 2.
 2. Allowlist, path safety, serializer round-trip, bundled-skill classifier, lock helper. Checks: round-trip of current `MEMORY.md` and `USER.md` is byte-identical; `../../.env` and `auth.json` are rejected; TS `dir_hash` matches Hermes's Python; the helper blocks while Hermes's `MemoryStore` holds the lock and aborts after 5 s.
 3. Hub API plus auth plus Tailscale `whois`. Check: a request without the token gets 401; from a non-tailnet address the connection is refused; a PUT with a stale `If-Match` gets 409.
-4. Skills sync. Check: edit a skill on the Mac, one cycle later it appears on pelle byte-identical with a history snapshot. Edit the same file on both sides: conflict file lands in `conflicts/`, the newer one is live.
-5. Memory merge. Checks: merging (A, B) and (B, A) gives byte-identical output; add one entry on each side while apart; after sync both files hold both entries. Delete an entry on the Mac; it is gone on pelle. Two edits of the same entry produce both versions plus a log line. A merge that would exceed 2200 chars is not written, and `conflicts/` holds the candidate.
+4. Skills sync. Check: edit a skill on the Mac, one cycle later it appears on hubhost byte-identical with a history snapshot. Edit the same file on both sides: conflict file lands in `conflicts/`, the newer one is live.
+5. Memory merge. Checks: merging (A, B) and (B, A) gives byte-identical output; add one entry on each side while apart; after sync both files hold both entries. Delete an entry on the Mac; it is gone on hubhost. Two edits of the same entry produce both versions plus a log line. A merge that would exceed 2200 chars is not written, and `conflicts/` holds the candidate.
 6. Watcher, backoff, wake handling, service units. Check: with the hub stopped, the client logs one line per backoff step, and recovers within 60 s of the hub returning, with no manual action.
 7. `hsync once --dry-run`, `status`, `restore`, and a test suite for the merge functions (table-driven, including every L/R/B combination in section 6).
 
@@ -197,5 +197,5 @@ Memory files are entries separated by a line containing only `§`. Entry order i
 
 1. Repo: private `clyqramilian/hermes-sync` on GitHub, created already, hosts source only. Sync traffic never goes through GitHub; it moves only between the two machines over Tailscale. Push the spec as `SPEC.md` and build in this repo.
 2. Default profile only. `profiles/` is never synced.
-3. Conflict alerts go to Milian's Google Chat DM. The tool itself does not post. It writes `NEEDS_ATTENTION` and exposes `hsync status --json` (fields: `conflicts`, `overLimit`, `lastSync`, `lastError`); a Hermes cron job on pelle reads that and sends the DM. Build the JSON output and keep it stable. Milestone 6 adds two optional per-host fields, `lastCycleAt` (ISO date) and `hubReachable` (boolean). Existing fields are unchanged.
-4. The Mac runs client mode only. Sync is two-way: changes made on either machine propagate to the other. pelle is only the always-on meeting point, not the master copy.
+3. Conflict alerts go to a Google Chat DM. The tool itself does not post. It writes `NEEDS_ATTENTION` and exposes `hsync status --json` (fields: `conflicts`, `overLimit`, `lastSync`, `lastError`); a Hermes cron job on hubhost reads that and sends the DM. Build the JSON output and keep it stable. Milestone 6 adds two optional per-host fields, `lastCycleAt` (ISO date) and `hubReachable` (boolean). Existing fields are unchanged.
+4. The Mac runs client mode only. Sync is two-way: changes made on either machine propagate to the other. hubhost is only the always-on meeting point, not the master copy.

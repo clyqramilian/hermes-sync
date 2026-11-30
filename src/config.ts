@@ -14,7 +14,7 @@ export type ConfigFile = {
   role: Role;
   /** Hermes home to sync (default ~/.hermes). */
   hermesHome: string;
-  /** Client: hub base URL, e.g. http://pelle.tailnet.ts.net:47821 */
+  /** Client: hub base URL, e.g. http://hub.tailnet.ts.net:47821 */
   hubUrl?: string;
   /** Hub: tailnet address to bind; default auto-detected Tailscale IPv4. Never a wildcard. */
   bind?: string;

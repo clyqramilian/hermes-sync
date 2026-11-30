@@ -193,11 +193,11 @@ describe("memory sync: SPEC milestone 5 checks", () => {
   });
 
   test("two edits of the same entry: both versions plus a near-duplicate log line", async () => {
-    await writeMem(w.macHome, "MEMORY.md", ["Milian prefers short answers, with code first and no filler.", "Base entry two."]);
-    await writeMem(w.hubHome, "MEMORY.md", ["Milian prefers short answers with code first.", "Base entry two."]);
+    await writeMem(w.macHome, "MEMORY.md", ["User prefers short answers, with code first and no filler.", "Base entry two."]);
+    await writeMem(w.hubHome, "MEMORY.md", ["User prefers short answers with code first.", "Base entry two."]);
     await cycle(w);
     const got = await readMem(w.hubHome);
-    assert.ok(got.includes("Milian prefers short answers, with code first and no filler.") && got.includes("Milian prefers short answers with code first."));
+    assert.ok(got.includes("User prefers short answers, with code first and no filler.") && got.includes("User prefers short answers with code first."));
     assert.ok(!got.includes("Base entry one."));
     assert.ok((await rawMem(w.macHome)).equals(await rawMem(w.hubHome)));
     const log = await readFile(w.s.logPath, "utf8");
